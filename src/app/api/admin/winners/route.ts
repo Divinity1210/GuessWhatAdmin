@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createServiceClient } from "@/lib/supabase";
+import { compareOptionRank, fetchAllRows } from "@/lib/supabase-pagination";
 
 export type PrizeTier = {
   rank_from: number;
@@ -87,37 +88,10 @@ export async function GET(req: NextRequest) {
     const requestedSessionId = searchParams.get("sessionId") || "";
     const format = searchParams.get("format") || "json";
 
-    const [
-      { data: sessions },
-      { data: entries },
-      { data: answers },
-      { data: questions },
-      { data: profiles },
-      { data: appSettings },
-      { data: auditLogs },
-    ] = await Promise.all([
-      supabase
-        .from("game_sessions")
-        .select("*")
-        .order("starts_at", { ascending: false }),
-      supabase
-        .from("session_entries")
-        .select("*"),
-      supabase
-        .from("answers")
-        .select("entry_id, session_id, question_id, option_id, response_ms"),
-      supabase
-        .from("questions")
-        .select("id, question_options(id, position)"),
-      supabase
-        .from("profiles")
-        .select("id, username, full_name, state, gender, phone"),
-      supabase.from("app_settings").select("key, value"),
-      supabase
-        .from("audit_logs")
-        .select("id, actor_id, target_id, detail")
-        .eq("action", "gameplay_attempt_archived"),
-    ]);
+    const { data: sessions } = await supabase
+      .from("game_sessions")
+      .select("*")
+      .order("starts_at", { ascending: false });
 
     const allSessions = sessions ?? [];
     if (allSessions.length === 0) {
@@ -134,6 +108,61 @@ export async function GET(req: NextRequest) {
       allSessions[0];
 
     const sessionId = targetSession.id;
+
+    // Fetch ONLY this session's entries, answers, and archived attempts with full pagination
+    // so PostgREST's 1,000-row cap never drops winners' latest runs or replays.
+    const [
+      sessionEntries,
+      sessionAnswers,
+      sessionArchived,
+      { data: questions },
+      profiles,
+      appSettings,
+    ] = await Promise.all([
+      fetchAllRows((from, to) =>
+        supabase
+          .from("session_entries")
+          .select("*")
+          .eq("session_id", sessionId)
+          .order("joined_at", { ascending: true })
+          .order("id", { ascending: true })
+          .range(from, to)
+      ),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("answers")
+          .select("entry_id, session_id, question_id, option_id, response_ms")
+          .eq("session_id", sessionId)
+          .order("id", { ascending: true })
+          .range(from, to)
+      ),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("audit_logs")
+          .select("id, actor_id, target_id, detail")
+          .eq("action", "gameplay_attempt_archived")
+          .eq("target_id", sessionId)
+          .order("id", { ascending: true })
+          .range(from, to)
+      ),
+      supabase
+        .from("questions")
+        .select("id, question_options(id, position)"),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("profiles")
+          .select("id, username, full_name, state, gender, phone")
+          .order("id", { ascending: true })
+          .range(from, to)
+      ),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("app_settings")
+          .select("key, value")
+          .order("key", { ascending: true })
+          .range(from, to)
+      ),
+    ]);
 
     const profileMap = new Map<
       string,
@@ -194,17 +223,12 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // Filter archived logs for this session
-    const sessionArchived = (auditLogs ?? []).filter((l) => {
-      const d = (l.detail ?? {}) as ArchivedAttemptDetail;
-      return (d.session_id || l.target_id) === sessionId;
-    });
-
     // Calculate live consensus scores for this session (including archived attempt answers)
-    const sessionAnswers = (answers ?? []).filter((a) => a.session_id === sessionId);
     const optionPicks = new Map<string, number>();
+    const optionTimeMs = new Map<string, number>();
     for (const a of sessionAnswers) {
       optionPicks.set(a.option_id, (optionPicks.get(a.option_id) ?? 0) + 1);
+      optionTimeMs.set(a.option_id, (optionTimeMs.get(a.option_id) ?? 0) + Number(a.response_ms ?? 0));
     }
     for (const l of sessionArchived) {
       const d = (l.detail ?? {}) as ArchivedAttemptDetail;
@@ -212,6 +236,10 @@ export async function GET(req: NextRequest) {
         for (const ans of d.answers) {
           if (ans.option_id) {
             optionPicks.set(ans.option_id, (optionPicks.get(ans.option_id) ?? 0) + 1);
+            optionTimeMs.set(
+              ans.option_id,
+              (optionTimeMs.get(ans.option_id) ?? 0) + Number(ans.response_ms ?? 0)
+            );
           }
         }
       }
@@ -222,10 +250,12 @@ export async function GET(req: NextRequest) {
       const opts = [...(q.question_options ?? [])].sort(
         (a: { position: number }, b: { position: number }) => a.position - b.position
       );
-      const ranked = [...opts].sort((a, b) => {
-        const diff = (optionPicks.get(b.id) ?? 0) - (optionPicks.get(a.id) ?? 0);
-        return diff !== 0 ? diff : a.position - b.position;
-      });
+      const ranked = [...opts].sort((a, b) =>
+        compareOptionRank(a, b, (id) => ({
+          count: optionPicks.get(id) ?? 0,
+          totalMs: optionTimeMs.get(id) ?? 0,
+        }))
+      );
       ranked.forEach((opt, idx) => {
         optionPts.set(opt.id, Math.max(10 - idx, 1));
       });
@@ -248,58 +278,72 @@ export async function GET(req: NextRequest) {
 
     const maxWinnerRank = Math.max(...structure.map((t) => Number(t.rank_to ?? 0)), 36);
 
-    const sessionEntries = (entries ?? []).filter((e) => e.session_id === sessionId);
-    const scoredEntries = sessionEntries.map((e) => {
-      const agg = entryAgg.get(e.id);
-      const currentScore = agg && agg.count > 0 ? agg.score : Number(e.total_score ?? 0);
-      const currentTimeMs =
-        agg && agg.count > 0 ? agg.ms : Number(e.total_response_ms ?? 0);
+    const scoredEntries = sessionEntries
+      .map((e) => {
+        const agg = entryAgg.get(e.id);
+        const playerArch = sessionArchived.filter((l) => {
+          const d = (l.detail ?? {}) as ArchivedAttemptDetail;
+          return d.entry_id === e.id || l.actor_id === e.user_id;
+        });
 
-      let bestScore = currentScore;
-      let bestTimeMs =
-        currentTimeMs > 0
-          ? currentTimeMs
-          : Number(e.total_response_ms ?? 45000);
+        const candidates: { score: number; ms: number; srcPrio: number }[] = [];
 
-      const playerArch = sessionArchived.filter((l) => {
-        const d = (l.detail ?? {}) as ArchivedAttemptDetail;
-        return d.entry_id === e.id || l.actor_id === e.user_id;
-      });
-
-      for (const log of playerArch) {
-        const d = (log.detail ?? {}) as ArchivedAttemptDetail;
-        let archDynScore = 0;
-        let archDynMs = 0;
-        const hasArchAnswers = Array.isArray(d.answers) && d.answers.length > 0;
-        if (hasArchAnswers) {
-          for (const ans of d.answers!) {
-            archDynScore += optionPts.get(ans.option_id) ?? 1;
-            archDynMs += Number(ans.response_ms ?? 0);
+        for (const log of playerArch) {
+          const d = (log.detail ?? {}) as ArchivedAttemptDetail;
+          let archDynScore = 0;
+          let archDynMs = 0;
+          const hasArchAnswers = Array.isArray(d.answers) && d.answers.length > 0;
+          if (hasArchAnswers) {
+            for (const ans of d.answers!) {
+              archDynScore += optionPts.get(ans.option_id) ?? 1;
+              archDynMs += Number(ans.response_ms ?? 0);
+            }
+          }
+          const candScore = hasArchAnswers ? archDynScore : Number(d.total_score ?? 0);
+          const candMs = Number(d.total_response_ms || archDynMs || 0);
+          if (candScore > 0) {
+            candidates.push({ score: candScore, ms: candMs, srcPrio: 1 });
           }
         }
-        const candScore = hasArchAnswers ? archDynScore : Number(d.total_score ?? 0);
-        const candMs = Number(d.total_response_ms || archDynMs || 45000);
-        if (
-          candScore > bestScore ||
-          (candScore === bestScore && candMs < bestTimeMs)
-        ) {
-          bestScore = candScore;
-          bestTimeMs = candMs;
+
+        if (agg && agg.count > 0) {
+          candidates.push({ score: agg.score, ms: agg.ms, srcPrio: 2 });
+        } else if (playerArch.length === 0 && Number(e.total_score ?? 0) > 0) {
+          candidates.push({
+            score: Number(e.total_score ?? 0),
+            ms: Number(e.total_response_ms ?? 0),
+            srcPrio: 3,
+          });
         }
-      }
 
-      return {
-        ...e,
-        computedScore: bestScore,
-        computedTimeMs: bestTimeMs,
-        attemptsCount: Math.max(1, playerArch.length + (agg && agg.count > 0 ? 1 : 0)),
-      };
-    });
+        if (candidates.length === 0) {
+          return null;
+        }
 
-    // Sort by Best Score DESC, then Best Total Time (ms) ASC
+        candidates.sort((a, b) => {
+          if (b.score !== a.score) return b.score - a.score;
+          if (a.ms !== b.ms) return a.ms - b.ms;
+          return a.srcPrio - b.srcPrio;
+        });
+
+        const best = candidates[0];
+
+        return {
+          ...e,
+          computedScore: best.score,
+          computedTimeMs: best.ms,
+          attemptsCount: Math.max(1, playerArch.length + (agg && agg.count > 0 ? 1 : 0)),
+        };
+      })
+      .filter((row): row is NonNullable<typeof row> => row !== null);
+
+    // Sort matching SQL RPC: Best Score DESC, Best Total Time (ms) ASC, joined_at ASC, entry_id ASC
     scoredEntries.sort((a, b) => {
       if (b.computedScore !== a.computedScore) return b.computedScore - a.computedScore;
-      return a.computedTimeMs - b.computedTimeMs;
+      if (a.computedTimeMs !== b.computedTimeMs) return a.computedTimeMs - b.computedTimeMs;
+      const joinedDiff = new Date(a.joined_at).getTime() - new Date(b.joined_at).getTime();
+      if (joinedDiff !== 0) return joinedDiff;
+      return String(a.id).localeCompare(String(b.id));
     });
 
     const winners = scoredEntries
@@ -623,42 +667,10 @@ export async function PATCH(req: NextRequest) {
         return NextResponse.json({ error: uErr.message }, { status: 500 });
       }
 
-      // Update prize_awarded on existing ranked entries AND leaderboards table for this session
-      const [{ data: entries }, { data: lbRows }] = await Promise.all([
-        supabase
-          .from("session_entries")
-          .select("id, total_score, total_response_ms, final_rank")
-          .eq("session_id", sessionId),
-        supabase
-          .from("leaderboards")
-          .select("user_id, rank")
-          .eq("session_id", sessionId),
-      ]);
-
-      const sorted = [...(entries ?? [])].sort((a, b) => {
-        const diff = Number(b.total_score ?? 0) - Number(a.total_score ?? 0);
-        if (diff !== 0) return diff;
-        return Number(a.total_response_ms ?? Infinity) - Number(b.total_response_ms ?? Infinity);
+      // Recompute rankings and prize allocations atomically via the Postgres SQL RPC
+      await supabase.rpc("recalculate_session_leaderboard", {
+        p_session_id: sessionId,
       });
-
-      await Promise.all([
-        ...sorted.map((entry, i) => {
-          const rank = i + 1;
-          const prize = getPrizeForRank(rank, nextStructure);
-          return supabase
-            .from("session_entries")
-            .update({ final_rank: rank, prize_awarded: prize })
-            .eq("id", entry.id);
-        }),
-        ...(lbRows ?? []).map((lb) => {
-          const prize = getPrizeForRank(Number(lb.rank), nextStructure);
-          return supabase
-            .from("leaderboards")
-            .update({ prize })
-            .eq("session_id", sessionId)
-            .eq("user_id", lb.user_id);
-        }),
-      ]);
 
       return NextResponse.json({
         ok: true,

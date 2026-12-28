@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createServiceClient } from "@/lib/supabase";
+import { compareOptionRank } from "@/lib/supabase-pagination";
 
 export async function GET(req: NextRequest) {
   try {
@@ -9,7 +10,6 @@ export async function GET(req: NextRequest) {
 
     const [
       { data: questions, error },
-      { data: answers },
       { data: sessions },
       { data: sessionQuestions },
     ] = await Promise.all([
@@ -17,9 +17,6 @@ export async function GET(req: NextRequest) {
         .from("questions")
         .select("*, question_options(*)")
         .order("created_at", { ascending: false }),
-      supabase
-        .from("answers")
-        .select("question_id, option_id, session_id, response_ms"),
       supabase
         .from("game_sessions")
         .select("id, name, status, starts_at, ends_at")
@@ -33,6 +30,24 @@ export async function GET(req: NextRequest) {
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 500 });
     }
+
+    // Aggregate exact unlimited-scale vote counts and times per option directly from Postgres RPC
+    // (includes both current `answers` and all archived replay attempts, matching Player App).
+    const targetSessionIds =
+      sessionFilter !== "all"
+        ? [sessionFilter]
+        : (sessions ?? []).map((s) => s.id);
+
+    const feedbackResults = await Promise.all(
+      targetSessionIds.map(async (sid) => {
+        const { data: fb } = await supabase.rpc("get_session_feedback_summary", {
+          p_session_id: sid,
+        });
+        return fb as {
+          optionStats?: { optionId: string; selectionCount: number; totalMs: number }[];
+        } | null;
+      })
+    );
 
     const sessionMap = new Map<
       string,
@@ -65,16 +80,20 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // Count real-time guesses and response time per option_id (scoped by sessionFilter if set)
+    // Count real-time guesses and response time per option_id from Postgres RPC results
     const countByOption = new Map<string, number>();
     const timeByOption = new Map<string, number>();
-    for (const ans of answers ?? []) {
-      if (sessionFilter !== "all" && ans.session_id !== sessionFilter) continue;
-      countByOption.set(ans.option_id, (countByOption.get(ans.option_id) ?? 0) + 1);
-      timeByOption.set(
-        ans.option_id,
-        (timeByOption.get(ans.option_id) ?? 0) + Number(ans.response_ms ?? 0)
-      );
+    for (const fb of feedbackResults) {
+      for (const stat of fb?.optionStats ?? []) {
+        countByOption.set(
+          stat.optionId,
+          (countByOption.get(stat.optionId) ?? 0) + Number(stat.selectionCount ?? 0)
+        );
+        timeByOption.set(
+          stat.optionId,
+          (timeByOption.get(stat.optionId) ?? 0) + Number(stat.totalMs ?? 0)
+        );
+      }
     }
 
     // Enrich each question's options with real-time guesses, percentage, avg time, and ascribed points (10 down to 1)
@@ -83,17 +102,13 @@ export async function GET(req: NextRequest) {
         (a: { position: number }, b: { position: number }) => a.position - b.position
       );
 
-      // Rank options by guesses DESC; if there is a draw, fastest time gets more points
-      const ranked = [...rawOpts].sort((a, b) => {
-        const aCount = countByOption.get(a.id) ?? 0;
-        const bCount = countByOption.get(b.id) ?? 0;
-        if (bCount !== aCount) return bCount - aCount;
-        if (aCount > 0) {
-          const timeDiff = (timeByOption.get(a.id) ?? 0) - (timeByOption.get(b.id) ?? 0);
-          if (timeDiff !== 0) return timeDiff;
-        }
-        return a.position - b.position;
-      });
+      // Rank options matching Player App RPC: guesses DESC, totalMs ASC (when > 0), position ASC, id ASC
+      const ranked = [...rawOpts].sort((a, b) =>
+        compareOptionRank(a, b, (id) => ({
+          count: countByOption.get(id) ?? 0,
+          totalMs: timeByOption.get(id) ?? 0,
+        }))
+      );
 
       const pointsByOption = new Map<string, number>();
       const rankByOption = new Map<string, number>();

@@ -133,6 +133,7 @@ type SessionComparisonItem = {
 
 type GameplayAnalyticsResponse = {
   generatedAt: string;
+  selectedSessionId?: string;
   overview: {
     totalPlays: number;
     completedPlays: number;
@@ -209,7 +210,7 @@ function formatDuration(ms: number): string {
 export default function AdminGameplayAnalyticsPage() {
   const [data, setData] = useState<GameplayAnalyticsResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [sessionId, setSessionId] = useState("all");
+  const [sessionId, setSessionId] = useState<string>("");
   const [selectedQuestionId, setSelectedQuestionId] = useState<string>("");
   const [showOnlySessionQuestions, setShowOnlySessionQuestions] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
@@ -218,17 +219,22 @@ export default function AdminGameplayAnalyticsPage() {
     "all" | "live_options" | "points_time" | "repeat_sessions" | "history"
   >("all");
 
-  // Support deep-linking ?sessionId=... from Sessions / Leaderboards pages
+  // Support deep-linking ?sessionId=... from Sessions / Leaderboards pages,
+  // otherwise default to the active or latest session so totals match Player App results.
   useEffect(() => {
     if (typeof window !== "undefined") {
       const sp = new URLSearchParams(window.location.search);
       const sid = sp.get("sessionId");
-      if (sid) setSessionId(sid);
+      setSessionId(sid || "auto");
     }
   }, []);
 
+  const resolvedSessionId =
+    sessionId === "auto" ? (data?.selectedSessionId ?? "all") : (sessionId || "all");
+
   const fetchAnalytics = useCallback(
     async (silent = false) => {
+      if (!sessionId) return;
       if (!silent) setLoading(true);
       try {
         const params = new URLSearchParams();
@@ -239,16 +245,19 @@ export default function AdminGameplayAnalyticsPage() {
         });
         const json = (await res.json()) as GameplayAnalyticsResponse;
         setData(json);
+        const effSessionId = json.selectedSessionId ?? (sessionId === "auto" ? "all" : sessionId);
         if (json.questionBreakdown?.length > 0) {
           const currentExists = json.questionBreakdown.some(
-            (q) => q.id === selectedQuestionId && (sessionId === "all" || !showOnlySessionQuestions || q.assignedToSession)
+            (q) =>
+              q.id === selectedQuestionId &&
+              (effSessionId === "all" || !showOnlySessionQuestions || q.assignedToSession)
           );
           if (!currentExists) {
             const firstAssigned =
               json.questionBreakdown.find(
-                (q) => (sessionId === "all" || q.assignedToSession) && q.totalSelections > 0
+                (q) => (effSessionId === "all" || q.assignedToSession) && q.totalSelections > 0
               ) ??
-              json.questionBreakdown.find((q) => sessionId === "all" || q.assignedToSession) ??
+              json.questionBreakdown.find((q) => effSessionId === "all" || q.assignedToSession) ??
               json.questionBreakdown[0];
             if (firstAssigned) setSelectedQuestionId(firstAssigned.id);
           }
@@ -268,27 +277,27 @@ export default function AdminGameplayAnalyticsPage() {
 
   // Real-time 5-second polling when live mode is active
   useEffect(() => {
-    if (!livePolling) return;
+    if (!livePolling || !sessionId) return;
     const timer = setInterval(() => {
       fetchAnalytics(true);
     }, 5000);
     return () => clearInterval(timer);
-  }, [livePolling, fetchAnalytics]);
+  }, [livePolling, sessionId, fetchAnalytics]);
 
   const buildExportUrl = (format: "plays_csv" | "options_csv" | "sessions_csv") => {
     const params = new URLSearchParams();
-    if (sessionId !== "all") params.set("sessionId", sessionId);
+    if (resolvedSessionId !== "all") params.set("sessionId", resolvedSessionId);
     if (searchQuery.trim()) params.set("q", searchQuery.trim());
     params.set("format", format);
     return `/api/admin/gameplay?${params.toString()}`;
   };
 
   const sessionsList = data?.filters.sessions ?? [];
-  const currentSessionIndex = sessionsList.findIndex((s) => s.id === sessionId);
+  const currentSessionIndex = sessionsList.findIndex((s) => s.id === resolvedSessionId);
 
   const handleStepSession = (dir: -1 | 1) => {
     if (sessionsList.length === 0) return;
-    if (sessionId === "all") {
+    if (resolvedSessionId === "all") {
       setSessionId(sessionsList[0].id);
       return;
     }
@@ -297,7 +306,7 @@ export default function AdminGameplayAnalyticsPage() {
   };
 
   const visibleQuestions = (data?.questionBreakdown ?? []).filter((q) => {
-    if (sessionId !== "all" && showOnlySessionQuestions) {
+    if (resolvedSessionId !== "all" && showOnlySessionQuestions) {
       return q.assignedToSession !== false;
     }
     return true;
@@ -419,7 +428,7 @@ export default function AdminGameplayAnalyticsPage() {
             type="button"
             onClick={() => setSessionId("all")}
             className={`px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap border transition-colors ${
-              sessionId === "all"
+              resolvedSessionId === "all"
                 ? "bg-amber-500 text-slate-950 border-amber-400"
                 : "bg-[#080b11] text-slate-300 border-white/10 hover:border-white/25"
             }`}
@@ -427,7 +436,7 @@ export default function AdminGameplayAnalyticsPage() {
             All Sessions (Global Bank)
           </button>
           {sessionsList.map((s, idx) => {
-            const selected = sessionId === s.id;
+            const selected = resolvedSessionId === s.id;
             const comp = data?.sessionComparison.find((c) => c.sessionId === s.id);
             return (
               <button
@@ -491,16 +500,16 @@ export default function AdminGameplayAnalyticsPage() {
           ))}
         </div>
 
-        {sessionId !== "all" && (
+        {resolvedSessionId !== "all" && (
           <div className="flex items-center gap-2">
             <a
-              href={`/admin/leaderboards?sessionId=${sessionId}`}
+              href={`/admin/leaderboards?sessionId=${resolvedSessionId}`}
               className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-amber-300"
             >
               Session Leaderboard ↗
             </a>
             <a
-              href={`/admin/winners?sessionId=${sessionId}`}
+              href={`/admin/winners?sessionId=${resolvedSessionId}`}
               className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-emerald-300"
             >
               Session Winners ↗
@@ -612,7 +621,7 @@ export default function AdminGameplayAnalyticsPage() {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2.5">
-                    {sessionId !== "all" && (
+                    {resolvedSessionId !== "all" && (
                       <div className="inline-flex rounded-xl bg-[#080b11] border border-white/10 p-1">
                         <button
                           type="button"

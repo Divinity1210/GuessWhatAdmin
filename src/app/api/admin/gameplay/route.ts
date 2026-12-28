@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createServiceClient } from "@/lib/supabase";
+import { compareOptionRank, fetchAllRows } from "@/lib/supabase-pagination";
 
 function escapeCsv(val: string | number | null | undefined): string {
   const s = String(val ?? "");
@@ -22,39 +23,37 @@ type ArchivedAttemptDetail = {
   answers?: { question_id: string; option_id: string; response_ms?: number }[];
 };
 
+type ArchivedAttemptSummaryRow = {
+  id: number | string;
+  target_id: string | null;
+  session_id: string | null;
+  total_score: string | number | null;
+  total_response_ms: string | number | null;
+  questions_answered: string | number | null;
+};
+
 export async function GET(req: NextRequest) {
   try {
     const supabase = createServiceClient();
     const { searchParams } = new URL(req.url);
 
-    const sessionFilter = searchParams.get("sessionId") || "all";
+    const rawSessionParam = searchParams.get("sessionId") || "all";
     const questionFilter = searchParams.get("questionId") || "all";
     const searchFilter = (searchParams.get("q") || "").trim().toLowerCase();
     const format = searchParams.get("format") || "json";
 
     const [
       { data: sessions },
-      { data: entries },
-      { data: answers },
       { data: questions },
       { data: sessionQuestions },
-      { data: profiles },
-      { data: auditLogs },
+      profiles,
+      entries,
+      answers,
     ] = await Promise.all([
       supabase
         .from("game_sessions")
         .select("id, name, status, starts_at, ends_at, prize_pool, entry_fee_coins")
         .order("starts_at", { ascending: false }),
-      supabase
-        .from("session_entries")
-        .select(
-          "id, session_id, user_id, joined_at, completed_at, total_score, total_response_ms, final_rank, prize_awarded"
-        )
-        .order("joined_at", { ascending: false }),
-      supabase
-        .from("answers")
-        .select("id, entry_id, session_id, question_id, option_id, response_ms, answered_at")
-        .order("answered_at", { ascending: false }),
       supabase
         .from("questions")
         .select("id, title, category, type, status, question_options(id, label, position, media_url)")
@@ -63,22 +62,93 @@ export async function GET(req: NextRequest) {
         .from("session_questions")
         .select("session_id, question_id, position")
         .order("position", { ascending: true }),
-      supabase
-        .from("profiles")
-        .select("id, username, full_name, state, gender"),
-      supabase
-        .from("audit_logs")
-        .select("id, actor_id, action, target_table, target_id, detail, created_at")
-        .in("action", [
-          "gameplay_start",
-          "gameplay_replay",
-          "gameplay_attempt_archived",
-          "gameplay_answer",
-          "gameplay_complete",
-        ])
-        .order("created_at", { ascending: false })
-        .limit(500),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("profiles")
+          .select("id, username, full_name, state, gender")
+          .order("id", { ascending: true })
+          .range(from, to)
+      ),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("session_entries")
+          .select(
+            "id, session_id, user_id, joined_at, completed_at, total_score, total_response_ms, final_rank, prize_awarded"
+          )
+          .order("joined_at", { ascending: false })
+          .order("id", { ascending: false })
+          .range(from, to)
+      ),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("answers")
+          .select("id, entry_id, session_id, question_id, option_id, response_ms, answered_at")
+          .order("answered_at", { ascending: false })
+          .order("id", { ascending: false })
+          .range(from, to)
+      ),
     ]);
+
+    const sessionsList = sessions ?? [];
+    const sessionFilter =
+      rawSessionParam === "auto"
+        ? sessionsList.find((s) => s.status === "active")?.id ??
+          sessionsList[0]?.id ??
+          "all"
+        : rawSessionParam;
+
+    // Fetch ALL archived replay attempts with full pagination (never truncated at 500 or 1,000).
+    // When a single session is selected, only download full answer arrays for that session,
+    // and fetch lightweight scalar summaries for the cross-session comparison table.
+    const [archivedAttemptLogs, archivedSummaryRows] =
+      sessionFilter !== "all"
+        ? await Promise.all([
+            fetchAllRows((from, to) =>
+              supabase
+                .from("audit_logs")
+                .select("id, actor_id, action, target_table, target_id, detail, created_at")
+                .eq("action", "gameplay_attempt_archived")
+                .eq("target_id", sessionFilter)
+                .order("created_at", { ascending: false })
+                .order("id", { ascending: false })
+                .range(from, to)
+            ),
+            fetchAllRows<ArchivedAttemptSummaryRow>((from, to) =>
+              supabase
+                .from("audit_logs")
+                .select(
+                  "id, target_id, session_id:detail->>session_id, total_score:detail->>total_score, total_response_ms:detail->>total_response_ms, questions_answered:detail->>questions_answered"
+                )
+                .eq("action", "gameplay_attempt_archived")
+                .order("id", { ascending: true })
+                .range(from, to)
+            ),
+          ])
+        : await (async () => {
+            const fullLogs = await fetchAllRows((from, to) =>
+              supabase
+                .from("audit_logs")
+                .select("id, actor_id, action, target_table, target_id, detail, created_at")
+                .eq("action", "gameplay_attempt_archived")
+                .order("created_at", { ascending: false })
+                .order("id", { ascending: false })
+                .range(from, to)
+            );
+            const summaries: ArchivedAttemptSummaryRow[] = fullLogs.map((l) => {
+              const d = (l.detail ?? {}) as ArchivedAttemptDetail;
+              return {
+                id: l.id,
+                target_id: l.target_id,
+                session_id: d.session_id ?? null,
+                total_score: d.total_score ?? null,
+                total_response_ms: d.total_response_ms ?? null,
+                questions_answered: Array.isArray(d.answers)
+                  ? d.answers.length
+                  : (d.questions_answered ?? null),
+              };
+            });
+            return [fullLogs, summaries] as const;
+          })();
 
     const profileMap = new Map<
       string,
@@ -181,14 +251,6 @@ export async function GET(req: NextRequest) {
       return true;
     });
 
-    const archivedAttemptLogs = (auditLogs ?? []).filter((log) => {
-      if (log.action !== "gameplay_attempt_archived") return false;
-      const d = (log.detail ?? {}) as ArchivedAttemptDetail;
-      const sid = d.session_id || log.target_id || "";
-      if (sessionFilter !== "all" && sid !== sessionFilter) return false;
-      return true;
-    });
-
     // ── Compute Per-Question Option Selections, Percentages, Points (10 down to 1), & Timings ──
     const optionStatsByQuestion = new Map<
       string,
@@ -286,11 +348,13 @@ export async function GET(req: NextRequest) {
           }
         }
 
-        // Sort options by selections DESC, tie-broken by original position ASC
-        const rankedOptions = [...q.options].sort((a, b) => {
-          const diff = (oMap.get(b.id)?.selections ?? 0) - (oMap.get(a.id)?.selections ?? 0);
-          return diff !== 0 ? diff : a.position - b.position;
-        });
+        // Sort options matching Player App RPC: selections DESC, totalMs ASC (when > 0), position ASC, id ASC
+        const rankedOptions = [...q.options].sort((a, b) =>
+          compareOptionRank(a, b, (id) => ({
+            count: oMap.get(id)?.selections ?? 0,
+            totalMs: oMap.get(id)?.totalMs ?? 0,
+          }))
+        );
 
         const enrichedOptions = rankedOptions.map((opt, idx) => {
           const st = oMap.get(opt.id);
@@ -719,34 +783,36 @@ export async function GET(req: NextRequest) {
       totalGuessesCount > 0 ? Math.round(globalAnswerTimeMs / totalGuessesCount) : 0;
 
     // ── Compare Gameplay Activity Across Sessions ──
-    const allArchivedLogs = (auditLogs ?? []).filter(
-      (log) => log.action === "gameplay_attempt_archived"
-    );
-
     const sessionComparison = (sessions ?? []).map((s) => {
       const sEntries = (entries ?? []).filter((e) => e.session_id === s.id);
       const sAnswers = (answers ?? []).filter((a) => a.session_id === s.id);
-      const sArchived = allArchivedLogs.filter((l) => {
-        const d = (l.detail ?? {}) as ArchivedAttemptDetail;
-        return (d.session_id || l.target_id) === s.id;
-      });
+      const sArchived = archivedSummaryRows.filter(
+        (l) => (l.session_id || l.target_id) === s.id
+      );
 
       const sPlayers = new Set(sEntries.map((e) => e.user_id)).size;
       const sTotalPlays = sEntries.length + sArchived.length;
       const sRepeatPlays = Math.max(0, sTotalPlays - sPlayers);
       const sRepeatRatePct =
-        sPlayers > 0 ? Number(((sRepeatPlays / sTotalPlays) * 100).toFixed(1)) : 0;
+        sPlayers > 0 && sTotalPlays > 0
+          ? Number(((sRepeatPlays / sTotalPlays) * 100).toFixed(1))
+          : 0;
 
       const sAnswerMs = sAnswers.reduce((sum, a) => sum + Number(a.response_ms ?? 0), 0);
-      const sArchMs = sArchived.reduce((sum, l) => {
-        const d = (l.detail ?? {}) as ArchivedAttemptDetail;
-        return sum + Number(d.total_response_ms ?? 0);
-      }, 0);
+      const sArchMs = sArchived.reduce(
+        (sum, l) => sum + Number(l.total_response_ms ?? 0),
+        0
+      );
+      const sArchQuestions = sArchived.reduce(
+        (sum, l) => sum + Number(l.questions_answered ?? 10),
+        0
+      );
       const sTotalTimeMs = sAnswerMs + sArchMs;
+      const sTotalQuestions = sAnswers.length + sArchQuestions;
 
       const sScores = [
         ...sEntries.filter((e) => e.total_score != null).map((e) => Number(e.total_score)),
-        ...sArchived.map((l) => Number(((l.detail ?? {}) as ArchivedAttemptDetail).total_score ?? 0)).filter((v) => v > 0),
+        ...sArchived.map((l) => Number(l.total_score ?? 0)).filter((v) => v > 0),
       ];
       const sAvgScore =
         sScores.length > 0
@@ -764,11 +830,11 @@ export async function GET(req: NextRequest) {
         totalPlays: sTotalPlays,
         repeatPlays: sRepeatPlays,
         repeatRatePct: sRepeatRatePct,
-        totalQuestionsAnswered: sAnswers.length + sArchived.length * 10,
+        totalQuestionsAnswered: sTotalQuestions,
         liveQuestionsAnswered: sAnswers.length,
         avgScore: sAvgScore,
         avgQuestionTimeMs:
-          sAnswers.length > 0 ? Math.round(sAnswerMs / sAnswers.length) : 0,
+          sTotalQuestions > 0 ? Math.round(sTotalTimeMs / sTotalQuestions) : 0,
         totalTimeSpentMs: sTotalTimeMs,
       };
     });
@@ -960,6 +1026,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({
       generatedAt: new Date().toISOString(),
+      selectedSessionId: sessionFilter,
       overview: {
         totalPlays,
         completedPlays: completedPlaysCount,

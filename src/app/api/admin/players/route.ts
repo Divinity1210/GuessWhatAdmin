@@ -1,5 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createServiceClient } from "@/lib/supabase";
+import { fetchAllRows } from "@/lib/supabase-pagination";
+
+type PlayerArchivedSummaryRow = {
+  id: number | string;
+  actor_id: string | null;
+  target_id: string | null;
+  created_at: string;
+  session_id: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  total_score: string | number | null;
+  total_response_ms: string | number | null;
+  final_rank: string | number | null;
+};
 
 function escapeCsv(val: string | number | null | undefined): string {
   const s = String(val ?? "");
@@ -31,26 +45,35 @@ export async function GET(req: NextRequest) {
     const search = (searchParams.get("q") || "").trim().toLowerCase();
 
     const [
-      { data: profiles, error: pErr },
+      profiles,
       { data: sessions },
-      { data: entries },
+      entries,
       { data: tickets },
       { data: auditLogs },
-      { data: settings },
+      archivedReplays,
+      settings,
     ] = await Promise.all([
-      supabase
-        .from("profiles")
-        .select("*, wallets(coin_balance, reward_balance, withdrawable_balance)")
-        .order("created_at", { ascending: false }),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("profiles")
+          .select("*, wallets(coin_balance, reward_balance, withdrawable_balance)")
+          .order("created_at", { ascending: false })
+          .order("id", { ascending: false })
+          .range(from, to)
+      ),
       supabase
         .from("game_sessions")
         .select("id, name, status, starts_at, ends_at, prize_pool"),
-      supabase
-        .from("session_entries")
-        .select(
-          "id, session_id, user_id, joined_at, completed_at, total_score, total_response_ms, final_rank, prize_awarded"
-        )
-        .order("joined_at", { ascending: false }),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("session_entries")
+          .select(
+            "id, session_id, user_id, joined_at, completed_at, total_score, total_response_ms, final_rank, prize_awarded"
+          )
+          .order("joined_at", { ascending: false })
+          .order("id", { ascending: false })
+          .range(from, to)
+      ),
       supabase
         .from("support_tickets")
         .select("id, user_id, subject, category, status, created_at, updated_at, ticket_messages(id, body, created_at)")
@@ -58,16 +81,28 @@ export async function GET(req: NextRequest) {
       supabase
         .from("audit_logs")
         .select("id, actor_id, action, target_table, target_id, detail, ip_address, created_at")
+        .neq("action", "gameplay_answer")
         .order("created_at", { ascending: false })
         .limit(1000),
-      supabase
-        .from("app_settings")
-        .select("key, value"),
+      fetchAllRows<PlayerArchivedSummaryRow>((from, to) =>
+        supabase
+          .from("audit_logs")
+          .select(
+            "id, actor_id, target_id, created_at, session_id:detail->>session_id, started_at:detail->>started_at, completed_at:detail->>completed_at, total_score:detail->>total_score, total_response_ms:detail->>total_response_ms, final_rank:detail->>final_rank"
+          )
+          .eq("action", "gameplay_attempt_archived")
+          .order("created_at", { ascending: false })
+          .order("id", { ascending: false })
+          .range(from, to)
+      ),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("app_settings")
+          .select("key, value")
+          .order("key", { ascending: true })
+          .range(from, to)
+      ),
     ]);
-
-    if (pErr) {
-      return NextResponse.json({ error: pErr.message }, { status: 500 });
-    }
 
     // Attempt to fetch auth emails via service role admin API
     const emailMap = new Map<string, { email: string; lastSignInAt: string | null }>();
@@ -205,27 +240,28 @@ export async function GET(req: NextRequest) {
         createdAt: log.created_at,
       });
       activityByUser.set(log.actor_id, list);
+    }
 
-      if (log.action === "gameplay_attempt_archived") {
-        const d = (log.detail ?? {}) as Record<string, unknown>;
-        const sid = String(d.session_id || log.target_id || "");
-        const sess = sessionMap.get(sid);
-        const gList = gameplayByUser.get(log.actor_id) ?? [];
-        gList.push({
-          id: `arch_${log.id}`,
-          sessionId: sid,
-          sessionName: sess?.name || "Game Session (Replay)",
-          sessionStatus: sess?.status || "completed",
-          joinedAt: String(d.started_at || log.created_at),
-          completedAt: String(d.completed_at || log.created_at),
-          totalScore: Number(d.total_score ?? 0),
-          totalResponseMs: Number(d.total_response_ms ?? 0),
-          finalRank: d.final_rank != null ? Number(d.final_rank) : null,
-          prizeAwarded: 0,
-          isReplay: true,
-        });
-        gameplayByUser.set(log.actor_id, gList);
-      }
+    // Add ALL archived replay attempts (paginated, zero truncation)
+    for (const log of archivedReplays ?? []) {
+      if (!log.actor_id) continue;
+      const sid = String(log.session_id || log.target_id || "");
+      const sess = sessionMap.get(sid);
+      const gList = gameplayByUser.get(log.actor_id) ?? [];
+      gList.push({
+        id: `arch_${log.id}`,
+        sessionId: sid,
+        sessionName: sess?.name || "Game Session (Replay)",
+        sessionStatus: sess?.status || "completed",
+        joinedAt: String(log.started_at || log.created_at),
+        completedAt: String(log.completed_at || log.created_at),
+        totalScore: Number(log.total_score ?? 0),
+        totalResponseMs: Number(log.total_response_ms ?? 0),
+        finalRank: log.final_rank != null ? Number(log.final_rank) : null,
+        prizeAwarded: 0,
+        isReplay: true,
+      });
+      gameplayByUser.set(log.actor_id, gList);
     }
 
     // Support tickets / complaints per player

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createServiceClient } from "@/lib/supabase";
+import { compareOptionRank, fetchAllRows } from "@/lib/supabase-pagination";
 
 function getAgeBand(dob: string | null | undefined): string {
   if (!dob) return "Unspecified";
@@ -29,6 +30,23 @@ function escapeCsv(val: string | number | null | undefined): string {
   return s;
 }
 
+type ArchivedAttemptDetail = {
+  entry_id?: string;
+  session_id?: string;
+  completed_at?: string;
+  answers?: { question_id?: string; option_id?: string; response_ms?: number }[];
+};
+
+type UnifiedResponseItem = {
+  id: string;
+  userId: string;
+  sessionId: string;
+  questionId: string;
+  optionId: string;
+  responseMs: number;
+  answeredAt: string;
+};
+
 export async function GET(req: NextRequest) {
   try {
     const supabase = createServiceClient();
@@ -40,38 +58,108 @@ export async function GET(req: NextRequest) {
     const ageFilter = searchParams.get("ageBand") || "all";
     const stateFilter = searchParams.get("state") || "all";
     const questionFilter = searchParams.get("questionId") || "all";
+    // "all_plays" (default) matches Player App & Gameplay totals (latest + archived replays).
+    // "unique_latest" restricts to each player's latest attempt in `answers` only.
+    const scope = searchParams.get("scope") === "unique_latest" ? "unique_latest" : "all_plays";
     const format = searchParams.get("format") || "json";
 
     const [
       { data: questions },
-      { data: answers },
-      { data: entries },
-      { data: profiles },
       { data: sessions },
+      answers,
+      entries,
+      profiles,
+      archivedLogs,
     ] = await Promise.all([
       supabase
         .from("questions")
         .select("id, title, category, type, status, question_options(id, label, position, media_url)")
         .order("created_at", { ascending: false }),
       supabase
-        .from("answers")
-        .select("id, entry_id, session_id, question_id, option_id, response_ms, answered_at")
-        .order("answered_at", { ascending: false }),
-      supabase
-        .from("session_entries")
-        .select("id, user_id"),
-      supabase
-        .from("profiles")
-        .select("id, gender, date_of_birth, state"),
-      supabase
         .from("game_sessions")
         .select("id, name, status, starts_at")
         .order("starts_at", { ascending: false }),
+      fetchAllRows((from, to) => {
+        let q = supabase
+          .from("answers")
+          .select("id, entry_id, session_id, question_id, option_id, response_ms, answered_at");
+        if (sessionFilter !== "all") q = q.eq("session_id", sessionFilter);
+        return q
+          .order("answered_at", { ascending: false })
+          .order("id", { ascending: false })
+          .range(from, to);
+      }),
+      fetchAllRows((from, to) => {
+        let q = supabase.from("session_entries").select("id, user_id");
+        if (sessionFilter !== "all") q = q.eq("session_id", sessionFilter);
+        return q.order("id", { ascending: true }).range(from, to);
+      }),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("profiles")
+          .select("id, gender, date_of_birth, state")
+          .order("id", { ascending: true })
+          .range(from, to)
+      ),
+      scope === "all_plays"
+        ? fetchAllRows((from, to) => {
+            let q = supabase
+              .from("audit_logs")
+              .select("id, actor_id, target_id, detail, created_at")
+              .eq("action", "gameplay_attempt_archived");
+            if (sessionFilter !== "all") q = q.eq("target_id", sessionFilter);
+            return q
+              .order("created_at", { ascending: false })
+              .order("id", { ascending: false })
+              .range(from, to);
+          })
+        : Promise.resolve([]),
     ]);
 
     const entryUserMap = new Map<string, string>();
     for (const e of entries ?? []) {
       entryUserMap.set(e.id, e.user_id);
+    }
+
+    // Build unified response list (current answers + archived replay answers when scope = "all_plays")
+    const unifiedResponses: UnifiedResponseItem[] = [];
+    for (const ans of answers ?? []) {
+      unifiedResponses.push({
+        id: String(ans.id),
+        userId: entryUserMap.get(ans.entry_id) ?? ans.entry_id,
+        sessionId: ans.session_id,
+        questionId: ans.question_id,
+        optionId: ans.option_id,
+        responseMs: Number(ans.response_ms ?? 0),
+        answeredAt: ans.answered_at,
+      });
+    }
+
+    if (scope === "all_plays") {
+      for (const log of archivedLogs ?? []) {
+        const d = (log.detail ?? {}) as ArchivedAttemptDetail;
+        const sid = d.session_id || log.target_id || "";
+        if (sessionFilter !== "all" && sid !== sessionFilter) continue;
+        const uid =
+          log.actor_id ||
+          (d.entry_id ? entryUserMap.get(d.entry_id) : undefined) ||
+          String(log.id);
+        const ts = d.completed_at || log.created_at;
+        if (Array.isArray(d.answers)) {
+          d.answers.forEach((a, idx) => {
+            if (!a.question_id || !a.option_id) return;
+            unifiedResponses.push({
+              id: `arch_${log.id}_${idx}`,
+              userId: uid,
+              sessionId: sid,
+              questionId: a.question_id,
+              optionId: a.option_id,
+              responseMs: Number(a.response_ms ?? 0),
+              answeredAt: ts,
+            });
+          });
+        }
+      }
     }
 
     const profileMap = new Map<
@@ -121,16 +209,15 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    // Filter answers based on demographic and session/category slicers
-    const filteredAnswers = (answers ?? []).filter((ans) => {
-      const q = questionMap.get(ans.question_id);
+    // Filter responses based on demographic and session/category slicers
+    const filteredAnswers = unifiedResponses.filter((ans) => {
+      const q = questionMap.get(ans.questionId);
       if (!q) return false;
       if (categoryFilter !== "all" && q.category !== categoryFilter) return false;
       if (questionFilter !== "all" && q.id !== questionFilter) return false;
-      if (sessionFilter !== "all" && ans.session_id !== sessionFilter) return false;
+      if (sessionFilter !== "all" && ans.sessionId !== sessionFilter) return false;
 
-      const userId = entryUserMap.get(ans.entry_id) ?? "";
-      const dem = profileMap.get(userId) ?? {
+      const dem = profileMap.get(ans.userId) ?? {
         gender: "Unspecified",
         ageBand: "Unspecified",
         state: "Unspecified",
@@ -149,7 +236,7 @@ export async function GET(req: NextRequest) {
       return true;
     });
 
-    // Overall demographic distributions across filtered answers
+    // Overall demographic distributions across filtered responses
     const genderCounts: Record<string, number> = { Male: 0, Female: 0, Unspecified: 0 };
     const ageCounts: Record<string, number> = {
       "18-24": 0,
@@ -164,9 +251,9 @@ export async function GET(req: NextRequest) {
     let totalResponseMs = 0;
 
     for (const ans of filteredAnswers) {
-      const userId = entryUserMap.get(ans.entry_id) ?? ans.entry_id;
+      const userId = ans.userId;
       respondentSet.add(userId);
-      totalResponseMs += Number(ans.response_ms ?? 0);
+      totalResponseMs += ans.responseMs;
       const dem = profileMap.get(userId) ?? {
         gender: "Unspecified",
         ageBand: "Unspecified",
@@ -179,7 +266,7 @@ export async function GET(req: NextRequest) {
       if (dem.complete) completeCount++;
     }
 
-    // Group answers by option_id for per-question brand intelligence
+    // Group responses by option_id for per-question brand intelligence
     const optionStats = new Map<
       string,
       {
@@ -193,8 +280,8 @@ export async function GET(req: NextRequest) {
     >();
 
     for (const ans of filteredAnswers) {
-      const userId = entryUserMap.get(ans.entry_id) ?? "";
-      const cur = optionStats.get(ans.option_id) ?? {
+      const userId = ans.userId;
+      const cur = optionStats.get(ans.optionId) ?? {
         count: 0,
         totalMs: 0,
         male: 0,
@@ -203,7 +290,7 @@ export async function GET(req: NextRequest) {
         states: {},
       };
       cur.count += 1;
-      cur.totalMs += Number(ans.response_ms ?? 0);
+      cur.totalMs += ans.responseMs;
       const dem = profileMap.get(userId);
       if (dem) {
         if (dem.gender === "Male") cur.male += 1;
@@ -211,7 +298,7 @@ export async function GET(req: NextRequest) {
         cur.ages[dem.ageBand] = (cur.ages[dem.ageBand] ?? 0) + 1;
         cur.states[dem.state] = (cur.states[dem.state] ?? 0) + 1;
       }
-      optionStats.set(ans.option_id, cur);
+      optionStats.set(ans.optionId, cur);
     }
 
     // Build structured question insights
@@ -227,12 +314,13 @@ export async function GET(req: NextRequest) {
           0
         );
 
-        // Rank options by count DESC, tie-broken by position ASC
-        const ranked = [...q.options].sort((a, b) => {
-          const diff =
-            (optionStats.get(b.id)?.count ?? 0) - (optionStats.get(a.id)?.count ?? 0);
-          return diff !== 0 ? diff : a.position - b.position;
-        });
+        // Rank options matching Player App RPC: count DESC, totalMs ASC (when > 0), position ASC, id ASC
+        const ranked = [...q.options].sort((a, b) =>
+          compareOptionRank(a, b, (id) => ({
+            count: optionStats.get(id)?.count ?? 0,
+            totalMs: optionStats.get(id)?.totalMs ?? 0,
+          }))
+        );
 
         const pointsMap = new Map<string, { rank: number; points: number }>();
         ranked.forEach((opt, idx) => {
@@ -371,9 +459,9 @@ export async function GET(req: NextRequest) {
       }
 
       for (const ans of filteredAnswers) {
-        const userId = entryUserMap.get(ans.entry_id) ?? ans.entry_id;
-        const q = questionMap.get(ans.question_id);
-        const meta = optMeta.get(ans.option_id);
+        const userId = ans.userId;
+        const q = questionMap.get(ans.questionId);
+        const meta = optMeta.get(ans.optionId);
         const dem = profileMap.get(userId) ?? {
           gender: "Unspecified",
           ageBand: "Unspecified",
@@ -384,13 +472,13 @@ export async function GET(req: NextRequest) {
         rows.push(
           [
             escapeCsv(ans.id),
-            escapeCsv(ans.answered_at),
-            escapeCsv(sessionMap.get(ans.session_id) || ans.session_id),
+            escapeCsv(ans.answeredAt),
+            escapeCsv(sessionMap.get(ans.sessionId) || ans.sessionId),
             escapeCsv(q?.category || "General"),
             escapeCsv(q?.title || ""),
             escapeCsv(meta?.label || ""),
             meta?.points ?? 1,
-            ans.response_ms ?? 0,
+            ans.responseMs,
             escapeCsv(anonHash),
             escapeCsv(dem.gender),
             escapeCsv(dem.ageBand),
@@ -415,6 +503,7 @@ export async function GET(req: NextRequest) {
       totalResponses > 0 ? Math.round((completeCount / totalResponses) * 100) : 100;
 
     return NextResponse.json({
+      scope,
       summary: {
         totalResponses,
         uniqueRespondents: respondentSet.size,

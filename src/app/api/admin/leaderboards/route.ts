@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createServiceClient } from "@/lib/supabase";
+import { compareOptionRank, fetchAllRows } from "@/lib/supabase-pagination";
 
 type PrizeTier = {
   rank_from: number;
@@ -62,43 +63,10 @@ export async function GET(req: NextRequest) {
     const requestedSessionId = searchParams.get("sessionId") || "";
     const searchQuery = (searchParams.get("q") || "").trim().toLowerCase();
 
-    const [
-      { data: sessions },
-      { data: entries },
-      { data: answers },
-      { data: questions },
-      { data: sessionQuestions },
-      { data: profiles },
-      { data: appSettings },
-      { data: auditLogs },
-    ] = await Promise.all([
-      supabase
-        .from("game_sessions")
-        .select("*")
-        .order("starts_at", { ascending: false }),
-      supabase
-        .from("session_entries")
-        .select("*"),
-      supabase
-        .from("answers")
-        .select("*"),
-      supabase
-        .from("questions")
-        .select("id, title, category, type, question_options(id, label, position, media_url)"),
-      supabase
-        .from("session_questions")
-        .select("session_id, question_id, position")
-        .order("position", { ascending: true }),
-      supabase
-        .from("profiles")
-        .select("id, username, full_name, state, gender"),
-      supabase.from("app_settings").select("key, value"),
-      supabase
-        .from("audit_logs")
-        .select("id, actor_id, target_id, detail, created_at")
-        .eq("action", "gameplay_attempt_archived")
-        .order("created_at", { ascending: false }),
-    ]);
+    const { data: sessions } = await supabase
+      .from("game_sessions")
+      .select("*")
+      .order("starts_at", { ascending: false });
 
     const allSessions = sessions ?? [];
     if (allSessions.length === 0) {
@@ -117,6 +85,67 @@ export async function GET(req: NextRequest) {
 
     const sessionId = targetSession.id;
 
+    // Fetch ONLY this session's entries, answers, and archived replays with full pagination
+    // so PostgREST's 1,000-row cap never drops answers or replay attempts.
+    const [
+      sessionEntries,
+      sessionAnswers,
+      sessionArchivedLogs,
+      { data: questions },
+      { data: sessionQuestions },
+      profiles,
+      { data: disputeSetting },
+    ] = await Promise.all([
+      fetchAllRows((from, to) =>
+        supabase
+          .from("session_entries")
+          .select("*")
+          .eq("session_id", sessionId)
+          .order("joined_at", { ascending: true })
+          .order("id", { ascending: true })
+          .range(from, to)
+      ),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("answers")
+          .select("*")
+          .eq("session_id", sessionId)
+          .order("answered_at", { ascending: true })
+          .order("id", { ascending: true })
+          .range(from, to)
+      ),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("audit_logs")
+          .select("id, actor_id, target_id, detail, created_at")
+          .eq("action", "gameplay_attempt_archived")
+          .eq("target_id", sessionId)
+          .order("created_at", { ascending: false })
+          .order("id", { ascending: false })
+          .range(from, to)
+      ),
+      supabase
+        .from("questions")
+        .select("id, title, category, type, question_options(id, label, position, media_url)"),
+      supabase
+        .from("session_questions")
+        .select("session_id, question_id, position")
+        .eq("session_id", sessionId)
+        .order("position", { ascending: true }),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("profiles")
+          .select("id, username, full_name, state, gender")
+          .order("id", { ascending: true })
+          .range(from, to)
+      ),
+      supabase
+        .from("app_settings")
+        .select("key, value")
+        .eq("key", `leaderboard_disputes_${sessionId}`)
+        .maybeSingle(),
+    ]);
+
     const profileMap = new Map<
       string,
       { username: string; fullName: string; state: string; gender: string }
@@ -131,8 +160,6 @@ export async function GET(req: NextRequest) {
     }
 
     // Lookup dispute statuses for this session
-    const disputeKey = `leaderboard_disputes_${sessionId}`;
-    const disputeSetting = (appSettings ?? []).find((r) => r.key === disputeKey);
     const disputeMap: Record<string, { status: string; note?: string; updatedAt?: string }> =
       ((disputeSetting?.value as {
         disputes?: Record<string, { status: string; note?: string; updatedAt?: string }>;
@@ -143,14 +170,7 @@ export async function GET(req: NextRequest) {
         >) ??
         {});
 
-    // Filter archived logs for this session
-    const sessionArchivedLogs = (auditLogs ?? []).filter((log) => {
-      const d = (log.detail ?? {}) as ArchivedAttemptDetail;
-      return (d.session_id || log.target_id) === sessionId;
-    });
-
     // Build question and option consensus rankings for this session (live answers + archived replay answers)
-    const sessionAnswers = (answers ?? []).filter((a) => a.session_id === sessionId);
     const optionPickCounts = new Map<string, number>();
     const optionTimeMs = new Map<string, number>();
     const questionTotalPicks = new Map<string, number>();
@@ -221,16 +241,12 @@ export async function GET(req: NextRequest) {
       const opts = [...(q.question_options ?? [])].sort(
         (a: { position: number }, b: { position: number }) => a.position - b.position
       );
-      const ranked = [...opts].sort((a, b) => {
-        const aPicks = optionPickCounts.get(a.id) ?? 0;
-        const bPicks = optionPickCounts.get(b.id) ?? 0;
-        if (bPicks !== aPicks) return bPicks - aPicks;
-        if (aPicks > 0) {
-          const timeDiff = (optionTimeMs.get(a.id) ?? 0) - (optionTimeMs.get(b.id) ?? 0);
-          if (timeDiff !== 0) return timeDiff;
-        }
-        return a.position - b.position;
-      });
+      const ranked = [...opts].sort((a, b) =>
+        compareOptionRank(a, b, (id) => ({
+          count: optionPickCounts.get(id) ?? 0,
+          totalMs: optionTimeMs.get(id) ?? 0,
+        }))
+      );
 
       ranked.forEach((opt, idx) => {
         const picks = optionPickCounts.get(opt.id) ?? 0;
@@ -294,139 +310,152 @@ export async function GET(req: NextRequest) {
       answersByEntry.set(entryId, buildBreakdownFromAnswerList(list));
     }
 
-    const sessionEntries = (entries ?? []).filter((e) => e.session_id === sessionId);
     const structure: PrizeTier[] =
       Array.isArray(targetSession.prize_structure) && targetSession.prize_structure.length > 0
         ? (targetSession.prize_structure as PrizeTier[])
         : DEFAULT_36_STRUCTURE;
 
-    const computedRows = sessionEntries.map((e) => {
-      const currentBreakdown = answersByEntry.get(e.id) ?? [];
-      const currentScore =
-        currentBreakdown.length > 0
-          ? currentBreakdown.reduce((sum, b) => sum + b.pointsAwarded, 0)
-          : Number(e.total_score ?? 0);
-      const currentTimeMs =
-        currentBreakdown.length > 0
-          ? currentBreakdown.reduce((sum, b) => sum + b.responseMs, 0)
-          : Number(e.total_response_ms ?? 0);
+    const computedRows = sessionEntries
+      .map((e) => {
+        const currentBreakdown = answersByEntry.get(e.id) ?? [];
+        const currentScore =
+          currentBreakdown.length > 0
+            ? currentBreakdown.reduce((sum, b) => sum + b.pointsAwarded, 0)
+            : Number(e.total_score ?? 0);
+        const currentTimeMs =
+          currentBreakdown.length > 0
+            ? currentBreakdown.reduce((sum, b) => sum + b.responseMs, 0)
+            : Number(e.total_response_ms ?? 0);
 
-      // Inspect all archived attempts for this player in this session
-      const playerArchivedLogs = sessionArchivedLogs.filter((l) => {
-        const d = (l.detail ?? {}) as ArchivedAttemptDetail;
-        return d.entry_id === e.id || l.actor_id === e.user_id;
-      });
-
-      type CandidateAttempt = {
-        score: number;
-        totalTimeMs: number;
-        breakdown: CalculationStep[];
-        guessesCount: number;
-        isFromArchive: boolean;
-      };
-
-      const candidates: CandidateAttempt[] = [];
-
-      if (
-        currentBreakdown.length > 0 ||
-        (playerArchivedLogs.length === 0 && e.total_score != null)
-      ) {
-        candidates.push({
-          score: currentScore,
-          totalTimeMs: currentTimeMs > 0 ? currentTimeMs : 45000,
-          breakdown: currentBreakdown,
-          guessesCount: currentBreakdown.length > 0 ? currentBreakdown.length : e.completed_at ? 10 : 0,
-          isFromArchive: false,
+        // Inspect all archived attempts for this player in this session
+        const playerArchivedLogs = sessionArchivedLogs.filter((l) => {
+          const d = (l.detail ?? {}) as ArchivedAttemptDetail;
+          return d.entry_id === e.id || l.actor_id === e.user_id;
         });
-      }
 
-      for (const log of playerArchivedLogs) {
-        const d = (log.detail ?? {}) as ArchivedAttemptDetail;
-        const hasArchAnswers = Array.isArray(d.answers) && d.answers.length > 0;
-        const archBreakdown = hasArchAnswers
-          ? buildBreakdownFromAnswerList(d.answers!)
-          : currentBreakdown;
-        const dynScore =
-          archBreakdown.length > 0
-            ? archBreakdown.reduce((sum, b) => sum + b.pointsAwarded, 0)
-            : 0;
-        // Always use live dynamic crowd-consensus score when answers exist so scores move up OR down as votes change
-        const bestArchScore = hasArchAnswers ? dynScore : Number(d.total_score ?? dynScore);
-        const dynTimeMs =
-          archBreakdown.length > 0
-            ? archBreakdown.reduce((sum, b) => sum + b.responseMs, 0)
-            : 0;
-        const archTimeMs = Number(d.total_response_ms || dynTimeMs || 45000);
+        type CandidateAttempt = {
+          score: number;
+          totalTimeMs: number;
+          breakdown: CalculationStep[];
+          guessesCount: number;
+          isFromArchive: boolean;
+          srcPrio: number;
+        };
 
-        candidates.push({
-          score: bestArchScore,
-          totalTimeMs: archTimeMs,
-          breakdown: archBreakdown,
-          guessesCount: Number(d.questions_answered ?? (archBreakdown.length || 10)),
-          isFromArchive: true,
+        const candidates: CandidateAttempt[] = [];
+
+        for (const log of playerArchivedLogs) {
+          const d = (log.detail ?? {}) as ArchivedAttemptDetail;
+          const hasArchAnswers = Array.isArray(d.answers) && d.answers.length > 0;
+          const archBreakdown = hasArchAnswers
+            ? buildBreakdownFromAnswerList(d.answers!)
+            : currentBreakdown;
+          const dynScore =
+            archBreakdown.length > 0
+              ? archBreakdown.reduce((sum, b) => sum + b.pointsAwarded, 0)
+              : 0;
+          // Always use live dynamic crowd-consensus score when answers exist so scores move up OR down as votes change
+          const bestArchScore = hasArchAnswers ? dynScore : Number(d.total_score ?? dynScore);
+          const dynTimeMs =
+            archBreakdown.length > 0
+              ? archBreakdown.reduce((sum, b) => sum + b.responseMs, 0)
+              : 0;
+          const archTimeMs = Number(d.total_response_ms || dynTimeMs || 0);
+
+          if (bestArchScore > 0) {
+            candidates.push({
+              score: bestArchScore,
+              totalTimeMs: archTimeMs,
+              breakdown: archBreakdown,
+              guessesCount: Number(d.questions_answered ?? (archBreakdown.length || 10)),
+              isFromArchive: true,
+              srcPrio: 1,
+            });
+          }
+        }
+
+        if (currentBreakdown.length > 0) {
+          candidates.push({
+            score: currentScore,
+            totalTimeMs: currentTimeMs,
+            breakdown: currentBreakdown,
+            guessesCount: currentBreakdown.length,
+            isFromArchive: false,
+            srcPrio: 2,
+          });
+        } else if (playerArchivedLogs.length === 0 && Number(e.total_score ?? 0) > 0) {
+          candidates.push({
+            score: Number(e.total_score ?? 0),
+            totalTimeMs: Number(e.total_response_ms ?? 0),
+            breakdown: [],
+            guessesCount: e.completed_at ? 10 : 0,
+            isFromArchive: false,
+            srcPrio: 3,
+          });
+        }
+
+        if (candidates.length === 0) {
+          return null;
+        }
+
+        // Match SQL RPC `recalculate_session_leaderboard`: highest score, lowest time, archive prio
+        candidates.sort((a, b) => {
+          if (b.score !== a.score) return b.score - a.score;
+          if (a.totalTimeMs !== b.totalTimeMs) return a.totalTimeMs - b.totalTimeMs;
+          return a.srcPrio - b.srcPrio;
         });
-      }
 
-      // Sort candidates: highest score first, shortest totalTimeMs tie-breaker
-      candidates.sort((a, b) => {
-        if (b.score !== a.score) return b.score - a.score;
-        return a.totalTimeMs - b.totalTimeMs;
-      });
+        const bestAttempt = candidates[0];
 
-      const bestAttempt: CandidateAttempt = candidates[0] ?? {
-        score: currentScore,
-        totalTimeMs: currentTimeMs,
-        breakdown: currentBreakdown,
-        guessesCount: currentBreakdown.length,
-        isFromArchive: false,
-      };
+        const attemptsCount =
+          playerArchivedLogs.length + (currentBreakdown.length > 0 ? 1 : 0);
 
-      const attemptsCount = Math.max(
-        1,
-        playerArchivedLogs.length + (currentBreakdown.length > 0 || e.completed_at ? 1 : 0)
-      );
+        const prof = profileMap.get(e.user_id) ?? {
+          username: "player",
+          fullName: "Player",
+          state: "Nigeria",
+          gender: "Unspecified",
+        };
 
-      const prof = profileMap.get(e.user_id) ?? {
-        username: "player",
-        fullName: "Player",
-        state: "Nigeria",
-        gender: "Unspecified",
-      };
+        const disp = disputeMap[e.id] || disputeMap[e.user_id] || {
+          status: "Clear",
+          note: "",
+        };
 
-      const disp = disputeMap[e.id] || disputeMap[e.user_id] || {
-        status: "Clear",
-        note: "",
-      };
+        return {
+          entryId: e.id,
+          userId: e.user_id,
+          username: prof.username,
+          fullName: prof.fullName,
+          state: prof.state,
+          gender: prof.gender,
+          storedRank: e.final_rank ?? null,
+          score: bestAttempt.score,
+          latestScore: currentBreakdown.length > 0 ? currentScore : bestAttempt.score,
+          latestTimeMs: currentBreakdown.length > 0 ? currentTimeMs : bestAttempt.totalTimeMs,
+          attemptsCount: Math.max(1, attemptsCount),
+          isBestFromPriorAttempt:
+            bestAttempt.isFromArchive && currentScore > 0 && bestAttempt.score > currentScore,
+          storedScore: e.total_score ?? null,
+          totalTimeMs: bestAttempt.totalTimeMs,
+          guessesSubmitted: bestAttempt.guessesCount,
+          joinedAt: e.joined_at,
+          completedAt: e.completed_at || e.joined_at,
+          disputeStatus: disp.status || "Clear",
+          disputeNote: disp.note || "",
+          calculationBreakdown: bestAttempt.breakdown,
+          storedPrize: Number(e.prize_awarded ?? 0),
+        };
+      })
+      .filter((row): row is NonNullable<typeof row> => row !== null);
 
-      return {
-        entryId: e.id,
-        userId: e.user_id,
-        username: prof.username,
-        fullName: prof.fullName,
-        state: prof.state,
-        gender: prof.gender,
-        storedRank: e.final_rank ?? null,
-        score: bestAttempt.score,
-        latestScore: currentScore > 0 ? currentScore : bestAttempt.score,
-        latestTimeMs: currentTimeMs > 0 ? currentTimeMs : bestAttempt.totalTimeMs,
-        attemptsCount,
-        isBestFromPriorAttempt:
-          bestAttempt.isFromArchive && currentScore > 0 && bestAttempt.score > currentScore,
-        storedScore: e.total_score ?? null,
-        totalTimeMs: bestAttempt.totalTimeMs,
-        guessesSubmitted: bestAttempt.guessesCount,
-        completedAt: e.completed_at || e.joined_at,
-        disputeStatus: disp.status || "Clear",
-        disputeNote: disp.note || "",
-        calculationBreakdown: bestAttempt.breakdown,
-        storedPrize: Number(e.prize_awarded ?? 0),
-      };
-    });
-
-    // Sort by Best Score DESC, then Best Total Time Taken (ms) ASC (Page 39 Tie-Breaker Rule)
+    // Sort matching SQL RPC: Best Score DESC, Best Total Time (ms) ASC, joined_at ASC, entry_id ASC
     computedRows.sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
-      return a.totalTimeMs - b.totalTimeMs;
+      if (a.totalTimeMs !== b.totalTimeMs) return a.totalTimeMs - b.totalTimeMs;
+      const joinedDiff = new Date(a.joinedAt).getTime() - new Date(b.joinedAt).getTime();
+      if (joinedDiff !== 0) return joinedDiff;
+      return a.entryId.localeCompare(b.entryId);
     });
 
     const leaderboard = computedRows
@@ -434,8 +463,7 @@ export async function GET(req: NextRequest) {
         const liveRank = idx + 1;
         const rankDelta =
           row.storedRank != null ? row.storedRank - liveRank : 0;
-        const allocatedPrize =
-          row.storedPrize > 0 ? row.storedPrize : getPrizeForRank(liveRank, structure);
+        const allocatedPrize = getPrizeForRank(liveRank, structure);
 
         return {
           ...row,
@@ -526,171 +554,19 @@ export async function PATCH(req: NextRequest) {
     }
 
     if (action === "recalculate_and_publish") {
-      // Recalculate Best-Score consensus points (10..1) and millisecond tie-breakers and persist to session_entries + leaderboards
-      const [
-        { data: session },
-        { data: entries },
-        { data: answers },
-        { data: questions },
-        { data: auditLogs },
-      ] = await Promise.all([
-        supabase.from("game_sessions").select("*").eq("id", sessionId).single(),
-        supabase.from("session_entries").select("*").eq("session_id", sessionId),
-        supabase.from("answers").select("*").eq("session_id", sessionId),
-        supabase.from("questions").select("id, question_options(id, position)"),
-        supabase
-          .from("audit_logs")
-          .select("id, actor_id, target_id, detail")
-          .eq("action", "gameplay_attempt_archived"),
-      ]);
-
-      if (!session) {
-        return NextResponse.json({ error: "Session not found" }, { status: 404 });
+      // Delegate to the single atomic Postgres SQL RPC used by the Player App so Admin and Player
+      // rankings, tie-breakers, and prize allocations always match with zero row truncation.
+      const { data: rpcData, error: rpcErr } = await supabase.rpc(
+        "recalculate_session_leaderboard",
+        { p_session_id: sessionId }
+      );
+      if (rpcErr) {
+        return NextResponse.json({ error: rpcErr.message }, { status: 500 });
       }
-
-      const sessionArchived = (auditLogs ?? []).filter((l) => {
-        const d = (l.detail ?? {}) as ArchivedAttemptDetail;
-        return (d.session_id || l.target_id) === sessionId;
-      });
-
-      const optionPicks = new Map<string, number>();
-      const optionTime = new Map<string, number>();
-      for (const a of answers ?? []) {
-        optionPicks.set(a.option_id, (optionPicks.get(a.option_id) ?? 0) + 1);
-        optionTime.set(a.option_id, (optionTime.get(a.option_id) ?? 0) + Number(a.response_ms ?? 0));
-      }
-      for (const l of sessionArchived) {
-        const d = (l.detail ?? {}) as ArchivedAttemptDetail;
-        if (Array.isArray(d.answers)) {
-          for (const ans of d.answers) {
-            if (ans.option_id) {
-              optionPicks.set(ans.option_id, (optionPicks.get(ans.option_id) ?? 0) + 1);
-              optionTime.set(ans.option_id, (optionTime.get(ans.option_id) ?? 0) + Number(ans.response_ms ?? 0));
-            }
-          }
-        }
-      }
-
-      const optionPts = new Map<string, number>();
-      for (const q of questions ?? []) {
-        const opts = [...(q.question_options ?? [])].sort(
-          (a: { position: number }, b: { position: number }) => a.position - b.position
-        );
-        const ranked = [...opts].sort((a, b) => {
-          const aPicks = optionPicks.get(a.id) ?? 0;
-          const bPicks = optionPicks.get(b.id) ?? 0;
-          if (bPicks !== aPicks) return bPicks - aPicks;
-          if (aPicks > 0) {
-            const timeDiff = (optionTime.get(a.id) ?? 0) - (optionTime.get(b.id) ?? 0);
-            if (timeDiff !== 0) return timeDiff;
-          }
-          return a.position - b.position;
-        });
-        ranked.forEach((opt, idx) => {
-          optionPts.set(opt.id, Math.max(10 - idx, 1));
-        });
-      }
-
-      const entryAgg = new Map<string, { score: number; ms: number; count: number }>();
-      for (const a of answers ?? []) {
-        const cur = entryAgg.get(a.entry_id) ?? { score: 0, ms: 0, count: 0 };
-        cur.score += optionPts.get(a.option_id) ?? 1;
-        cur.ms += Number(a.response_ms ?? 0);
-        cur.count += 1;
-        entryAgg.set(a.entry_id, cur);
-      }
-
-      const scored = (entries ?? []).map((e) => {
-        const agg = entryAgg.get(e.id);
-        let bestScore = agg && agg.count > 0 ? agg.score : Number(e.total_score ?? 0);
-        let bestMs =
-          agg && agg.count > 0 && agg.ms > 0
-            ? agg.ms
-            : Number(e.total_response_ms ?? (agg?.ms || 45000));
-
-        const pArch = sessionArchived.filter((l) => {
-          const d = (l.detail ?? {}) as ArchivedAttemptDetail;
-          return d.entry_id === e.id || l.actor_id === e.user_id;
-        });
-
-        for (const log of pArch) {
-          const d = (log.detail ?? {}) as ArchivedAttemptDetail;
-          let archDynScore = 0;
-          let archDynMs = 0;
-          const hasArchAnswers = Array.isArray(d.answers) && d.answers.length > 0;
-          if (hasArchAnswers) {
-            for (const ans of d.answers!) {
-              archDynScore += optionPts.get(ans.option_id) ?? 1;
-              archDynMs += Number(ans.response_ms ?? 0);
-            }
-          }
-          const candScore = hasArchAnswers ? archDynScore : Number(d.total_score ?? 0);
-          const candMs = Number(d.total_response_ms || archDynMs || 45000);
-          if (
-            candScore > bestScore ||
-            (candScore === bestScore && candMs < bestMs)
-          ) {
-            bestScore = candScore;
-            bestMs = candMs;
-          }
-        }
-
-        return {
-          ...e,
-          calc_score: bestScore,
-          calc_ms: bestMs,
-        };
-      });
-
-      scored.sort((a, b) => {
-        if (b.calc_score !== a.calc_score) return b.calc_score - a.calc_score;
-        return a.calc_ms - b.calc_ms;
-      });
-
-      const structure: PrizeTier[] =
-        Array.isArray(session.prize_structure) && session.prize_structure.length > 0
-          ? (session.prize_structure as PrizeTier[])
-          : DEFAULT_36_STRUCTURE;
-
-      const lbRowsToInsert: {
-        session_id: string;
-        user_id: string;
-        rank: number;
-        points: number;
-        response_ms: number;
-        prize: number;
-      }[] = [];
-
-      for (let i = 0; i < scored.length; i++) {
-        const row = scored[i];
-        const rank = i + 1;
-        const prize = getPrizeForRank(rank, structure);
-        await supabase
-          .from("session_entries")
-          .update({
-            total_score: row.calc_score,
-            total_response_ms: row.calc_ms,
-            final_rank: rank,
-            prize_awarded: prize,
-          })
-          .eq("id", row.id);
-
-        lbRowsToInsert.push({
-          session_id: sessionId,
-          user_id: row.user_id,
-          rank,
-          points: row.calc_score,
-          response_ms: row.calc_ms,
-          prize,
-        });
-      }
-
-      await supabase.from("leaderboards").delete().eq("session_id", sessionId);
-      if (lbRowsToInsert.length > 0) {
-        await supabase.from("leaderboards").insert(lbRowsToInsert);
-      }
-
-      return NextResponse.json({ ok: true, updatedCount: scored.length });
+      const updatedCount = Number(
+        (rpcData as { totalPlayers?: number } | null)?.totalPlayers ?? 0
+      );
+      return NextResponse.json({ ok: true, updatedCount });
     }
 
     return NextResponse.json({ error: "Invalid action" }, { status: 400 });

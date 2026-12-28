@@ -1,14 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createServiceClient } from "@/lib/supabase";
+import { fetchAllRows } from "@/lib/supabase-pagination";
 
-type ArchivedDetail = {
-  entry_id?: string;
-  session_id?: string;
-  total_score?: number;
-  total_response_ms?: number;
-  questions_answered?: number;
-  completed_at?: string;
-  answers?: { question_id: string; option_id: string; response_ms?: number }[];
+type ArchivedSummaryRow = {
+  id: number | string;
+  actor_id: string | null;
+  target_id: string | null;
+  created_at: string;
+  entry_id: string | null;
+  session_id: string | null;
+  total_score: string | number | null;
+  total_response_ms: string | number | null;
+  questions_answered: string | number | null;
 };
 
 type PrizeTier = {
@@ -80,47 +83,61 @@ export async function GET(req: NextRequest) {
     };
 
     const [
-      { data: profiles },
+      allProfiles,
       { data: sessions },
-      { data: entries },
-      { data: answers },
+      allEntries,
+      allAnswers,
       { data: questions },
-      { data: auditLogs },
+      allArchived,
       { data: appSettings },
     ] = await Promise.all([
-      supabase
-        .from("profiles")
-        .select("id, username, full_name, state, gender, status, created_at")
-        .order("created_at", { ascending: false }),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("profiles")
+          .select("id, username, full_name, state, gender, status, created_at")
+          .order("created_at", { ascending: false })
+          .order("id", { ascending: false })
+          .range(from, to)
+      ),
       supabase
         .from("game_sessions")
         .select("id, name, status, starts_at, ends_at, prize_pool, prize_structure, entry_fee_coins")
         .order("starts_at", { ascending: false }),
-      supabase
-        .from("session_entries")
-        .select("id, session_id, user_id, joined_at, completed_at, total_score, total_response_ms, final_rank, prize_awarded")
-        .order("joined_at", { ascending: false }),
-      supabase
-        .from("answers")
-        .select("id, entry_id, session_id, question_id, option_id, response_ms, answered_at")
-        .order("answered_at", { ascending: false }),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("session_entries")
+          .select("id, session_id, user_id, joined_at, completed_at, total_score, total_response_ms, final_rank, prize_awarded")
+          .order("joined_at", { ascending: false })
+          .order("id", { ascending: false })
+          .range(from, to)
+      ),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("answers")
+          .select("id, entry_id, session_id, question_id, option_id, response_ms, answered_at")
+          .order("answered_at", { ascending: false })
+          .order("id", { ascending: false })
+          .range(from, to)
+      ),
       supabase
         .from("questions")
         .select("id, status, category, type"),
-      supabase
-        .from("audit_logs")
-        .select("id, actor_id, action, target_id, detail, created_at")
-        .eq("action", "gameplay_attempt_archived")
-        .order("created_at", { ascending: false }),
+      fetchAllRows<ArchivedSummaryRow>((from, to) =>
+        supabase
+          .from("audit_logs")
+          .select(
+            "id, actor_id, target_id, created_at, entry_id:detail->>entry_id, session_id:detail->>session_id, total_score:detail->>total_score, total_response_ms:detail->>total_response_ms, questions_answered:detail->>questions_answered"
+          )
+          .eq("action", "gameplay_attempt_archived")
+          .order("created_at", { ascending: false })
+          .order("id", { ascending: false })
+          .range(from, to)
+      ),
       supabase.from("app_settings").select("key, value"),
     ]);
 
-    const allProfiles = profiles ?? [];
     const allSessions = sessions ?? [];
-    const allEntries = entries ?? [];
-    const allAnswers = answers ?? [];
     const allQuestions = questions ?? [];
-    const allArchived = auditLogs ?? [];
     const settingsList = appSettings ?? [];
 
     const profileMap = new Map<
@@ -149,8 +166,7 @@ export async function GET(req: NextRequest) {
         inDateRange(a.answered_at)
     );
     const filteredArchived = allArchived.filter((l) => {
-      const d = (l.detail ?? {}) as ArchivedDetail;
-      const sid = d.session_id || l.target_id || "";
+      const sid = l.session_id || l.target_id || "";
       if (sessionFilter !== "all" && sid !== sessionFilter) return false;
       return inDateRange(l.created_at);
     });
@@ -225,11 +241,10 @@ export async function GET(req: NextRequest) {
       let bestScore = Number(entry.total_score ?? 0);
       let bestMs = Number(entry.total_response_ms ?? 45000);
       for (const l of allArchived) {
-        const d = (l.detail ?? {}) as ArchivedDetail;
-        const sid = d.session_id || l.target_id;
-        if (sid === entry.session_id && (d.entry_id === entry.id || l.actor_id === entry.user_id)) {
-          const archScore = Number(d.total_score ?? 0);
-          const archMs = Number(d.total_response_ms ?? 45000);
+        const sid = l.session_id || l.target_id;
+        if (sid === entry.session_id && (l.entry_id === entry.id || l.actor_id === entry.user_id)) {
+          const archScore = Number(l.total_score ?? 0);
+          const archMs = Number(l.total_response_ms ?? 45000);
           if (archScore > bestScore || (archScore === bestScore && archMs < bestMs)) {
             bestScore = archScore;
             bestMs = archMs;
@@ -286,25 +301,19 @@ export async function GET(req: NextRequest) {
 
     // Archived guesses count
     const archivedGuessesInPeriod = filteredArchived.reduce((sum, l) => {
-      const d = (l.detail ?? {}) as ArchivedDetail;
-      const qCount = Array.isArray(d.answers)
-        ? d.answers.length
-        : Number(d.questions_answered ?? 10);
-      return sum + qCount;
+      return sum + Number(l.questions_answered ?? 10);
     }, 0);
 
     // Gameplay performance per session for chart
     const sessionPerformance = allSessions.map((s) => {
       const sEntries = filteredEntries.filter((e) => e.session_id === s.id);
       const sAnswers = filteredAnswers.filter((a) => a.session_id === s.id);
-      const sArchived = filteredArchived.filter((l) => {
-        const d = (l.detail ?? {}) as ArchivedDetail;
-        return (d.session_id || l.target_id) === s.id;
-      });
+      const sArchived = filteredArchived.filter(
+        (l) => (l.session_id || l.target_id) === s.id
+      );
 
       const sArchivedGuesses = sArchived.reduce((sum, l) => {
-        const d = (l.detail ?? {}) as ArchivedDetail;
-        return sum + (Array.isArray(d.answers) ? d.answers.length : Number(d.questions_answered ?? 10));
+        return sum + Number(l.questions_answered ?? 10);
       }, 0);
 
       const uniquePlayers = new Set(sEntries.map((e) => e.user_id)).size;

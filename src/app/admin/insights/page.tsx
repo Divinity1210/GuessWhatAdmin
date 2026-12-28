@@ -57,6 +57,7 @@ export default function BrandInsightsPage() {
   const [gender, setGender] = useState("all");
   const [ageBand, setAgeBand] = useState("all");
   const [stateLoc, setStateLoc] = useState("all");
+  const [scope, setScope] = useState<"all_plays" | "unique_latest">("all_plays");
   const [selectedQuestionId, setSelectedQuestionId] = useState<string>("");
 
   const buildQueryString = (extraFormat?: "summary_csv" | "raw_csv") => {
@@ -66,6 +67,7 @@ export default function BrandInsightsPage() {
     if (gender !== "all") params.set("gender", gender);
     if (ageBand !== "all") params.set("ageBand", ageBand);
     if (stateLoc !== "all") params.set("state", stateLoc);
+    if (scope !== "all_plays") params.set("scope", scope);
     if (extraFormat) params.set("format", extraFormat);
     return params.toString();
   };
@@ -96,7 +98,7 @@ export default function BrandInsightsPage() {
     return () => {
       active = false;
     };
-  }, [category, sessionId, gender, ageBand, stateLoc]);
+  }, [category, sessionId, gender, ageBand, stateLoc, scope]);
 
   const activeQuestion =
     data?.questions.find((q) => q.id === selectedQuestionId) ??
@@ -109,6 +111,7 @@ export default function BrandInsightsPage() {
     setGender("all");
     setAgeBand("all");
     setStateLoc("all");
+    setScope("all_plays");
   };
 
   const hasActiveFilter =
@@ -116,7 +119,8 @@ export default function BrandInsightsPage() {
     sessionId !== "all" ||
     gender !== "all" ||
     ageBand !== "all" ||
-    stateLoc !== "all";
+    stateLoc !== "all" ||
+    scope !== "all_plays";
 
   return (
     <div className="space-y-8 max-w-7xl mx-auto">
@@ -167,7 +171,7 @@ export default function BrandInsightsPage() {
           )}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
           <div>
             <label
               htmlFor="filter-category"
@@ -271,6 +275,26 @@ export default function BrandInsightsPage() {
                   {s.name}
                 </option>
               ))}
+            </select>
+          </div>
+
+          <div>
+            <label
+              htmlFor="filter-scope"
+              className="block text-[11px] font-semibold text-slate-400 mb-1"
+            >
+              Response Scope
+            </label>
+            <select
+              id="filter-scope"
+              value={scope}
+              onChange={(e) =>
+                setScope(e.target.value === "unique_latest" ? "unique_latest" : "all_plays")
+              }
+              className="w-full rounded-xl border border-white/10 bg-[#0b0e17] px-3 py-2.5 text-xs font-medium text-white focus:border-amber-500 focus:outline-none"
+            >
+              <option value="all_plays">All Plays (Matches Gameplay)</option>
+              <option value="unique_latest">Latest Entry per Player</option>
             </select>
           </div>
         </div>
