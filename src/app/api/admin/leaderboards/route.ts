@@ -170,7 +170,12 @@ export async function GET(req: NextRequest) {
         >) ??
         {});
 
-    // Build question and option consensus rankings for this session (live answers + archived replay answers)
+    const isLatestUnique =
+      (targetSession.scoring_mode ?? "latest_unique") !== "legacy_best_all_votes";
+
+    // Build question and option consensus rankings for this session.
+    // In `latest_unique` mode (Season 3+), count strictly 1 vote per player (`answers` only).
+    // In `legacy_best_all_votes` mode (Seasons 1, 2, 2B), include archived replay answers.
     const optionPickCounts = new Map<string, number>();
     const optionTimeMs = new Map<string, number>();
     const questionTotalPicks = new Map<string, number>();
@@ -182,24 +187,26 @@ export async function GET(req: NextRequest) {
     }
 
     let archivedAnswerCount = 0;
-    for (const log of sessionArchivedLogs) {
-      const d = (log.detail ?? {}) as ArchivedAttemptDetail;
-      if (Array.isArray(d.answers)) {
-        for (const ans of d.answers) {
-          if (ans.option_id && ans.question_id) {
-            optionPickCounts.set(
-              ans.option_id,
-              (optionPickCounts.get(ans.option_id) ?? 0) + 1
-            );
-            optionTimeMs.set(
-              ans.option_id,
-              (optionTimeMs.get(ans.option_id) ?? 0) + Number(ans.response_ms ?? 0)
-            );
-            questionTotalPicks.set(
-              ans.question_id,
-              (questionTotalPicks.get(ans.question_id) ?? 0) + 1
-            );
-            archivedAnswerCount += 1;
+    if (!isLatestUnique) {
+      for (const log of sessionArchivedLogs) {
+        const d = (log.detail ?? {}) as ArchivedAttemptDetail;
+        if (Array.isArray(d.answers)) {
+          for (const ans of d.answers) {
+            if (ans.option_id && ans.question_id) {
+              optionPickCounts.set(
+                ans.option_id,
+                (optionPickCounts.get(ans.option_id) ?? 0) + 1
+              );
+              optionTimeMs.set(
+                ans.option_id,
+                (optionTimeMs.get(ans.option_id) ?? 0) + Number(ans.response_ms ?? 0)
+              );
+              questionTotalPicks.set(
+                ans.question_id,
+                (questionTotalPicks.get(ans.question_id) ?? 0) + 1
+              );
+              archivedAnswerCount += 1;
+            }
           }
         }
       }
@@ -344,33 +351,35 @@ export async function GET(req: NextRequest) {
 
         const candidates: CandidateAttempt[] = [];
 
-        for (const log of playerArchivedLogs) {
-          const d = (log.detail ?? {}) as ArchivedAttemptDetail;
-          const hasArchAnswers = Array.isArray(d.answers) && d.answers.length > 0;
-          const archBreakdown = hasArchAnswers
-            ? buildBreakdownFromAnswerList(d.answers!)
-            : currentBreakdown;
-          const dynScore =
-            archBreakdown.length > 0
-              ? archBreakdown.reduce((sum, b) => sum + b.pointsAwarded, 0)
-              : 0;
-          // Always use live dynamic crowd-consensus score when answers exist so scores move up OR down as votes change
-          const bestArchScore = hasArchAnswers ? dynScore : Number(d.total_score ?? dynScore);
-          const dynTimeMs =
-            archBreakdown.length > 0
-              ? archBreakdown.reduce((sum, b) => sum + b.responseMs, 0)
-              : 0;
-          const archTimeMs = Number(d.total_response_ms || dynTimeMs || 0);
+        if (!isLatestUnique) {
+          for (const log of playerArchivedLogs) {
+            const d = (log.detail ?? {}) as ArchivedAttemptDetail;
+            const hasArchAnswers = Array.isArray(d.answers) && d.answers.length > 0;
+            const archBreakdown = hasArchAnswers
+              ? buildBreakdownFromAnswerList(d.answers!)
+              : currentBreakdown;
+            const dynScore =
+              archBreakdown.length > 0
+                ? archBreakdown.reduce((sum, b) => sum + b.pointsAwarded, 0)
+                : 0;
+            // Always use live dynamic crowd-consensus score when answers exist so scores move up OR down as votes change
+            const bestArchScore = hasArchAnswers ? dynScore : Number(d.total_score ?? dynScore);
+            const dynTimeMs =
+              archBreakdown.length > 0
+                ? archBreakdown.reduce((sum, b) => sum + b.responseMs, 0)
+                : 0;
+            const archTimeMs = Number(d.total_response_ms || dynTimeMs || 0);
 
-          if (bestArchScore > 0) {
-            candidates.push({
-              score: bestArchScore,
-              totalTimeMs: archTimeMs,
-              breakdown: archBreakdown,
-              guessesCount: Number(d.questions_answered ?? (archBreakdown.length || 10)),
-              isFromArchive: true,
-              srcPrio: 1,
-            });
+            if (bestArchScore > 0) {
+              candidates.push({
+                score: bestArchScore,
+                totalTimeMs: archTimeMs,
+                breakdown: archBreakdown,
+                guessesCount: Number(d.questions_answered ?? (archBreakdown.length || 10)),
+                isFromArchive: true,
+                srcPrio: 1,
+              });
+            }
           }
         }
 
@@ -383,7 +392,7 @@ export async function GET(req: NextRequest) {
             isFromArchive: false,
             srcPrio: 2,
           });
-        } else if (playerArchivedLogs.length === 0 && Number(e.total_score ?? 0) > 0) {
+        } else if (!isLatestUnique && playerArchivedLogs.length === 0 && Number(e.total_score ?? 0) > 0) {
           candidates.push({
             score: Number(e.total_score ?? 0),
             totalTimeMs: Number(e.total_response_ms ?? 0),

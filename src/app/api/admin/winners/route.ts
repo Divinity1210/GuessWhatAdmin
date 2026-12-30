@@ -223,23 +223,30 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // Calculate live consensus scores for this session (including archived attempt answers)
+    const isLatestUnique =
+      (targetSession.scoring_mode ?? "latest_unique") !== "legacy_best_all_votes";
+
+    // Calculate live consensus scores for this session.
+    // In `latest_unique` mode (Season 3+), count strictly 1 vote per player (`answers` only).
+    // In `legacy_best_all_votes` mode (Seasons 1, 2, 2B), include archived replay answers.
     const optionPicks = new Map<string, number>();
     const optionTimeMs = new Map<string, number>();
     for (const a of sessionAnswers) {
       optionPicks.set(a.option_id, (optionPicks.get(a.option_id) ?? 0) + 1);
       optionTimeMs.set(a.option_id, (optionTimeMs.get(a.option_id) ?? 0) + Number(a.response_ms ?? 0));
     }
-    for (const l of sessionArchived) {
-      const d = (l.detail ?? {}) as ArchivedAttemptDetail;
-      if (Array.isArray(d.answers)) {
-        for (const ans of d.answers) {
-          if (ans.option_id) {
-            optionPicks.set(ans.option_id, (optionPicks.get(ans.option_id) ?? 0) + 1);
-            optionTimeMs.set(
-              ans.option_id,
-              (optionTimeMs.get(ans.option_id) ?? 0) + Number(ans.response_ms ?? 0)
-            );
+    if (!isLatestUnique) {
+      for (const l of sessionArchived) {
+        const d = (l.detail ?? {}) as ArchivedAttemptDetail;
+        if (Array.isArray(d.answers)) {
+          for (const ans of d.answers) {
+            if (ans.option_id) {
+              optionPicks.set(ans.option_id, (optionPicks.get(ans.option_id) ?? 0) + 1);
+              optionTimeMs.set(
+                ans.option_id,
+                (optionTimeMs.get(ans.option_id) ?? 0) + Number(ans.response_ms ?? 0)
+              );
+            }
           }
         }
       }
@@ -288,27 +295,29 @@ export async function GET(req: NextRequest) {
 
         const candidates: { score: number; ms: number; srcPrio: number }[] = [];
 
-        for (const log of playerArch) {
-          const d = (log.detail ?? {}) as ArchivedAttemptDetail;
-          let archDynScore = 0;
-          let archDynMs = 0;
-          const hasArchAnswers = Array.isArray(d.answers) && d.answers.length > 0;
-          if (hasArchAnswers) {
-            for (const ans of d.answers!) {
-              archDynScore += optionPts.get(ans.option_id) ?? 1;
-              archDynMs += Number(ans.response_ms ?? 0);
+        if (!isLatestUnique) {
+          for (const log of playerArch) {
+            const d = (log.detail ?? {}) as ArchivedAttemptDetail;
+            let archDynScore = 0;
+            let archDynMs = 0;
+            const hasArchAnswers = Array.isArray(d.answers) && d.answers.length > 0;
+            if (hasArchAnswers) {
+              for (const ans of d.answers!) {
+                archDynScore += optionPts.get(ans.option_id) ?? 1;
+                archDynMs += Number(ans.response_ms ?? 0);
+              }
             }
-          }
-          const candScore = hasArchAnswers ? archDynScore : Number(d.total_score ?? 0);
-          const candMs = Number(d.total_response_ms || archDynMs || 0);
-          if (candScore > 0) {
-            candidates.push({ score: candScore, ms: candMs, srcPrio: 1 });
+            const candScore = hasArchAnswers ? archDynScore : Number(d.total_score ?? 0);
+            const candMs = Number(d.total_response_ms || archDynMs || 0);
+            if (candScore > 0) {
+              candidates.push({ score: candScore, ms: candMs, srcPrio: 1 });
+            }
           }
         }
 
         if (agg && agg.count > 0) {
           candidates.push({ score: agg.score, ms: agg.ms, srcPrio: 2 });
-        } else if (playerArch.length === 0 && Number(e.total_score ?? 0) > 0) {
+        } else if (!isLatestUnique && playerArch.length === 0 && Number(e.total_score ?? 0) > 0) {
           candidates.push({
             score: Number(e.total_score ?? 0),
             ms: Number(e.total_response_ms ?? 0),

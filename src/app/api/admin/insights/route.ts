@@ -58,9 +58,13 @@ export async function GET(req: NextRequest) {
     const ageFilter = searchParams.get("ageBand") || "all";
     const stateFilter = searchParams.get("state") || "all";
     const questionFilter = searchParams.get("questionId") || "all";
-    // "all_plays" (default) matches Player App & Gameplay totals (latest + archived replays).
-    // "unique_latest" restricts to each player's latest attempt in `answers` only.
-    const scope = searchParams.get("scope") === "unique_latest" ? "unique_latest" : "all_plays";
+    // "official" (default): matches each session's official tally (1 vote/player on Season 3+ `latest_unique`,
+    //   and all-plays on legacy completed Seasons 1, 2, 2B).
+    // "unique_latest": strictly 1 vote per unique player (`answers` only) across all sessions (clean brand survey data).
+    // "all_plays": includes all archived replay attempts across all sessions (full engagement telemetry).
+    const rawScope = searchParams.get("scope") || "official";
+    const scope =
+      rawScope === "unique_latest" || rawScope === "all_plays" ? rawScope : "official";
     const format = searchParams.get("format") || "json";
 
     const [
@@ -77,7 +81,7 @@ export async function GET(req: NextRequest) {
         .order("created_at", { ascending: false }),
       supabase
         .from("game_sessions")
-        .select("id, name, status, starts_at")
+        .select("id, name, status, starts_at, scoring_mode")
         .order("starts_at", { ascending: false }),
       fetchAllRows((from, to) => {
         let q = supabase
@@ -101,7 +105,7 @@ export async function GET(req: NextRequest) {
           .order("id", { ascending: true })
           .range(from, to)
       ),
-      scope === "all_plays"
+      scope !== "unique_latest"
         ? fetchAllRows((from, to) => {
             let q = supabase
               .from("audit_logs")
@@ -121,7 +125,12 @@ export async function GET(req: NextRequest) {
       entryUserMap.set(e.id, e.user_id);
     }
 
-    // Build unified response list (current answers + archived replay answers when scope = "all_plays")
+    const sessionScoringModeMap = new Map<string, string>();
+    for (const s of sessions ?? []) {
+      sessionScoringModeMap.set(s.id, s.scoring_mode || "latest_unique");
+    }
+
+    // Build unified response list
     const unifiedResponses: UnifiedResponseItem[] = [];
     for (const ans of answers ?? []) {
       unifiedResponses.push({
@@ -135,11 +144,15 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    if (scope === "all_plays") {
+    if (scope !== "unique_latest") {
       for (const log of archivedLogs ?? []) {
         const d = (log.detail ?? {}) as ArchivedAttemptDetail;
         const sid = d.session_id || log.target_id || "";
         if (sessionFilter !== "all" && sid !== sessionFilter) continue;
+        // In `official` scope, exclude replays for `latest_unique` (1-vote-per-player) sessions
+        if (scope === "official" && sessionScoringModeMap.get(sid) !== "legacy_best_all_votes") {
+          continue;
+        }
         const uid =
           log.actor_id ||
           (d.entry_id ? entryUserMap.get(d.entry_id) : undefined) ||

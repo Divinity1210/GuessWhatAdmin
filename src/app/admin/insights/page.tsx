@@ -57,7 +57,7 @@ export default function BrandInsightsPage() {
   const [gender, setGender] = useState("all");
   const [ageBand, setAgeBand] = useState("all");
   const [stateLoc, setStateLoc] = useState("all");
-  const [scope, setScope] = useState<"all_plays" | "unique_latest">("all_plays");
+  const [scope, setScope] = useState<"official" | "unique_latest" | "all_plays">("official");
   const [selectedQuestionId, setSelectedQuestionId] = useState<string>("");
 
   const buildQueryString = (extraFormat?: "summary_csv" | "raw_csv") => {
@@ -67,7 +67,7 @@ export default function BrandInsightsPage() {
     if (gender !== "all") params.set("gender", gender);
     if (ageBand !== "all") params.set("ageBand", ageBand);
     if (stateLoc !== "all") params.set("state", stateLoc);
-    if (scope !== "all_plays") params.set("scope", scope);
+    if (scope !== "official") params.set("scope", scope);
     if (extraFormat) params.set("format", extraFormat);
     return params.toString();
   };
@@ -111,7 +111,7 @@ export default function BrandInsightsPage() {
     setGender("all");
     setAgeBand("all");
     setStateLoc("all");
-    setScope("all_plays");
+    setScope("official");
   };
 
   const hasActiveFilter =
@@ -120,7 +120,7 @@ export default function BrandInsightsPage() {
     gender !== "all" ||
     ageBand !== "all" ||
     stateLoc !== "all" ||
-    scope !== "all_plays";
+    scope !== "official";
 
   return (
     <div className="space-y-8 max-w-7xl mx-auto">
@@ -288,13 +288,17 @@ export default function BrandInsightsPage() {
             <select
               id="filter-scope"
               value={scope}
-              onChange={(e) =>
-                setScope(e.target.value === "unique_latest" ? "unique_latest" : "all_plays")
-              }
+              onChange={(e) => {
+                const v = e.target.value;
+                setScope(
+                  v === "unique_latest" || v === "all_plays" ? v : "official"
+                );
+              }}
               className="w-full rounded-xl border border-white/10 bg-[#0b0e17] px-3 py-2.5 text-xs font-medium text-white focus:border-amber-500 focus:outline-none"
             >
-              <option value="all_plays">All Plays (Matches Gameplay)</option>
-              <option value="unique_latest">Latest Entry per Player</option>
+              <option value="official">Official Tally (1 Vote/Player on New Seasons)</option>
+              <option value="unique_latest">Unique Players Only (Deduplicated All)</option>
+              <option value="all_plays">All Plays Including Replays</option>
             </select>
           </div>
         </div>

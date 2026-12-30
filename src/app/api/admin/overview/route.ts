@@ -101,7 +101,7 @@ export async function GET(req: NextRequest) {
       ),
       supabase
         .from("game_sessions")
-        .select("id, name, status, starts_at, ends_at, prize_pool, prize_structure, entry_fee_coins")
+        .select("id, name, status, starts_at, ends_at, prize_pool, prize_structure, entry_fee_coins, scoring_mode")
         .order("starts_at", { ascending: false }),
       fetchAllRows((from, to) =>
         supabase
@@ -236,10 +236,18 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // Helper to get Best Score per entry in a session
+    const sessionScoringMode = new Map<string, string>();
+    for (const s of allSessions) {
+      sessionScoringMode.set(s.id, s.scoring_mode || "latest_unique");
+    }
+
+    // Helper to get active leaderboard score per entry in a session
     const getBestScoreForEntry = (entry: (typeof allEntries)[number]) => {
       let bestScore = Number(entry.total_score ?? 0);
       let bestMs = Number(entry.total_response_ms ?? 45000);
+      if (sessionScoringMode.get(entry.session_id) !== "legacy_best_all_votes") {
+        return { bestScore, bestMs };
+      }
       for (const l of allArchived) {
         const sid = l.session_id || l.target_id;
         if (sid === entry.session_id && (l.entry_id === entry.id || l.actor_id === entry.user_id)) {
@@ -299,8 +307,10 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    // Archived guesses count
+    // Archived guesses count (only counted toward official guesses for legacy sessions)
     const archivedGuessesInPeriod = filteredArchived.reduce((sum, l) => {
+      const sid = l.session_id || l.target_id || "";
+      if (sessionScoringMode.get(sid) !== "legacy_best_all_votes") return sum;
       return sum + Number(l.questions_answered ?? 10);
     }, 0);
 
@@ -312,9 +322,10 @@ export async function GET(req: NextRequest) {
         (l) => (l.session_id || l.target_id) === s.id
       );
 
-      const sArchivedGuesses = sArchived.reduce((sum, l) => {
-        return sum + Number(l.questions_answered ?? 10);
-      }, 0);
+      const sLegacy = (s.scoring_mode || "latest_unique") === "legacy_best_all_votes";
+      const sArchivedGuesses = sLegacy
+        ? sArchived.reduce((sum, l) => sum + Number(l.questions_answered ?? 10), 0)
+        : 0;
 
       const uniquePlayers = new Set(sEntries.map((e) => e.user_id)).size;
       const totalPlays = sEntries.length + sArchived.length;

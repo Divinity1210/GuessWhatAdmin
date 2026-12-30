@@ -52,7 +52,7 @@ export async function GET(req: NextRequest) {
     ] = await Promise.all([
       supabase
         .from("game_sessions")
-        .select("id, name, status, starts_at, ends_at, prize_pool, entry_fee_coins")
+        .select("id, name, status, starts_at, ends_at, prize_pool, entry_fee_coins, scoring_mode")
         .order("starts_at", { ascending: false }),
       supabase
         .from("questions")
@@ -172,6 +172,7 @@ export async function GET(req: NextRequest) {
         starts_at: string;
         ends_at: string;
         prize_pool: number;
+        scoring_mode: string;
       }
     >();
     for (const s of sessions ?? []) {
@@ -182,8 +183,11 @@ export async function GET(req: NextRequest) {
         starts_at: s.starts_at,
         ends_at: s.ends_at,
         prize_pool: Number(s.prize_pool ?? 0),
+        scoring_mode: s.scoring_mode || "latest_unique",
       });
     }
+    const isSessionLegacy = (sid: string) =>
+      sessionMap.get(sid)?.scoring_mode === "legacy_best_all_votes";
 
     const entryMap = new Map<
       string,
@@ -268,10 +272,13 @@ export async function GET(req: NextRequest) {
       optionStatsByQuestion.set(q.id, oMap);
     }
 
-    // Extract archived attempt answers so option counts & point buckets include all replays
+    // Include archived replay answers in option counts ONLY for legacy sessions (`legacy_best_all_votes`).
+    // For `latest_unique` sessions (Season 3+), crowd option counts strictly reflect 1 vote per player (`answers`).
     const archivedAnswerItems: { question_id: string; option_id: string; response_ms?: number }[] = [];
     for (const log of archivedAttemptLogs) {
       const d = (log.detail ?? {}) as ArchivedAttemptDetail;
+      const sid = d.session_id || log.target_id || "";
+      if (!isSessionLegacy(sid)) continue;
       if (Array.isArray(d.answers)) {
         for (const a of d.answers) {
           if (!a.question_id || !a.option_id) continue;
@@ -807,8 +814,9 @@ export async function GET(req: NextRequest) {
         (sum, l) => sum + Number(l.questions_answered ?? 10),
         0
       );
-      const sTotalTimeMs = sAnswerMs + sArchMs;
-      const sTotalQuestions = sAnswers.length + sArchQuestions;
+      const sLegacy = isSessionLegacy(s.id);
+      const sTotalTimeMs = sLegacy ? sAnswerMs + sArchMs : sAnswerMs;
+      const sTotalQuestions = sLegacy ? sAnswers.length + sArchQuestions : sAnswers.length;
 
       const sScores = [
         ...sEntries.filter((e) => e.total_score != null).map((e) => Number(e.total_score)),
